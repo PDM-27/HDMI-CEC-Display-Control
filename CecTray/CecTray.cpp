@@ -2658,31 +2658,51 @@ constexpr DWORD kInputIsRecentMs = 1500;
 
 DWORD g_inputWatchStarted = 0;
 
+// When Windows last turned the screen off, or 0. Input after it counts as a
+// person, however late the screen-on notice reaches this app. Measured from the
+// notice alone, the touch that woke the screen was missed whenever the notice
+// arrived more than a second and a half after it: on 2026-12-11 at 23:45 the
+// mouse was moved the moment the screen went off, Windows lit the screen for
+// it, and the television stayed off because the movement fell before the watch
+// began and nothing newer came. A screen lit by the television's own signal
+// returning has no input after the screen went off, so it still waits.
+DWORD g_screenOffTick = 0;
+
+// A number of milliseconds as text, for the service's log.
+std::string MsText(DWORD ms) { return std::to_string(ms); }
+
 // GUID_CONSOLE_DISPLAY_STATE, written out for the same reason as the power
 // setting GUIDs above. Data is 0 off, 1 on, 2 dimmed.
 constexpr GUID kConsoleDisplayState = {
     0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 
+// A watch that ends without seeing anyone says so, so the service's log can
+// tell a tray that saw nothing from one whose word never arrived.
 void StopWatchingForInput() {
     if (g_inputWatchStarted) {
         g_inputWatchStarted = 0;
         KillTimer(g_window, kInputWatchTimer);
+        g_commands.Post("CMD input-watch-ended");
     }
 }
 
 void CheckForInput() {
     // Recent, which takes in the touch that lit the screen a moment before the
-    // watch began, or any time since it began. Recent alone missed input once
-    // the checks slowed to every five seconds: a key pressed more than a second
-    // and a half before a check was never seen, so a person who touched the
-    // keyboard once and waited for the television waited in vain.
+    // watch began; any time since the screen went off, for when that notice
+    // was slow; or any time since the watch began. Recent alone missed input
+    // once the checks slowed to every five seconds: a key pressed more than a
+    // second and a half before a check was never seen, so a person who touched
+    // the keyboard once and waited for the television waited in vain.
     LASTINPUTINFO input = {sizeof(input)};
-    const DWORD watched = GetTickCount() - g_inputWatchStarted;
+    const DWORD now = GetTickCount();
+    const DWORD watched = now - g_inputWatchStarted;
+    const DWORD countsFrom = g_screenOffTick ? g_screenOffTick : g_inputWatchStarted;
     if (GetLastInputInfo(&input) &&
-        (GetTickCount() - input.dwTime < kInputIsRecentMs ||
-         static_cast<LONG>(input.dwTime - g_inputWatchStarted) >= 0)) {
-        g_commands.Post("CMD user-active");
-        StopWatchingForInput();
+        (now - input.dwTime < kInputIsRecentMs ||
+         static_cast<LONG>(input.dwTime - countsFrom) >= 0)) {
+        g_commands.Post("CMD user-active " + MsText(now - input.dwTime));
+        g_inputWatchStarted = 0;   // seen, so no "ended" message
+        KillTimer(g_window, kInputWatchTimer);
         return;
     }
     if (watched > kInputWatchForMs) {
@@ -2695,9 +2715,17 @@ void CheckForInput() {
 // The service is told the screen came on, whoever did it, because that is what
 // says a tray is here to answer the question at all. Without one - at the login
 // screen, or with this app closed - it turns the TV on straight away instead.
+// It also says how long ago the last input was, and how long ago the screen
+// went off, so a television left off can be traced in the service's log.
 void WatchForInput() {
-    g_commands.Post("CMD screen-on");
-    g_inputWatchStarted = GetTickCount();
+    LASTINPUTINFO input = {sizeof(input)};
+    const DWORD now = GetTickCount();
+    std::string request = "CMD screen-on ";
+    request += GetLastInputInfo(&input) ? MsText(now - input.dwTime) : "-";
+    request += " ";
+    request += g_screenOffTick ? MsText(now - g_screenOffTick) : "-";
+    g_commands.Post(request);
+    g_inputWatchStarted = now ? now : 1;
     SetTimer(g_window, kInputWatchTimer, kInputWatchFastMs, nullptr);
 }
 
@@ -6166,7 +6194,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
                     const DWORD state =
                         *reinterpret_cast<const DWORD*>(setting->Data);
                     if (state == 1) WatchForInput();
-                    if (state == 0) StopWatchingForInput();
+                    if (state == 0) {
+                        StopWatchingForInput();
+                        const DWORD now = GetTickCount();
+                        g_screenOffTick = now ? now : 1;
+                    }
                 }
             }
             return TRUE;

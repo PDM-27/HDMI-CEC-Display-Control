@@ -5367,15 +5367,24 @@ std::string HandlePipeRequest(const std::string& request) {
     // Real keyboard or mouse input, which only the tray can see. Sent for a few
     // seconds after the screen comes on, and nothing else, so this costs a
     // message about as often as a person sits down at the PC.
+    //
+    // The tray's three messages are logged, with the numbers it sends, because
+    // a television left off on 2026-12-11 could not be traced without them:
+    // the log said the service was waiting, and nothing said whether the tray
+    // had seen anyone or had spoken at all. Numbers are re-read before logging,
+    // so nothing but digits from the pipe reaches the log.
     if (verb == "CMD" && count >= 2 && parts[1] == "user-active") {
         const DWORD now = GetTickCount();
         g_userActiveTick = now ? now : 1;
         // A person is here. That matters when this service turned the TV off,
         // and equally after a wake, where it is the only reliable sign that
         // anybody is in the room.
-        if ((DisplayOwnsStandby() || g_wakePending.load()) && g_userWakeEvent) {
-            SetEvent(g_userWakeEvent);
-        }
+        const bool wanted = DisplayOwnsStandby() || g_wakePending.load();
+        Log("tray: keyboard or mouse input %s ms ago%s",
+            count >= 3 ? std::to_string(strtoul(parts[2].c_str(), nullptr, 10)).c_str()
+                       : "?",
+            wanted ? "" : "; nothing is waiting for it");
+        if (wanted && g_userWakeEvent) SetEvent(g_userWakeEvent);
         return "OK";
     }
 
@@ -5384,6 +5393,17 @@ std::string HandlePipeRequest(const std::string& request) {
     if (verb == "CMD" && count >= 2 && parts[1] == "screen-on") {
         const DWORD now = GetTickCount();
         g_trayScreenOnTick = now ? now : 1;
+        auto ms = [&](size_t i) {
+            return count > i && parts[i] != "-"
+                       ? std::to_string(strtoul(parts[i].c_str(), nullptr, 10)) + " ms ago"
+                       : std::string("unknown");
+        };
+        Log("tray: screen on; last input %s, screen went off %s",
+            ms(2).c_str(), ms(3).c_str());
+        return "OK";
+    }
+    if (verb == "CMD" && count >= 2 && parts[1] == "input-watch-ended") {
+        Log("tray: stopped watching, no keyboard or mouse input seen");
         return "OK";
     }
     if (verb == "DEVICES") return DescribeDevices();
