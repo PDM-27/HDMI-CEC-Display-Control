@@ -129,6 +129,20 @@ bool CecDevice::Initialise() {
                             (1u << kLogicalAddressBroadcast));
 }
 
+bool CecDevice::StillSetUp() {
+    std::vector<uint8_t> control;
+    std::vector<uint8_t> mask;
+    if (!backend_.ReadDpcd(port_, kCecTunnelingControl, 1, control) ||
+        !backend_.ReadDpcd(port_, kCecLogicalAddressMask, 2, mask)) {
+        lastError_ = backend_.LastError();
+        return false;
+    }
+    const uint16_t held = static_cast<uint16_t>(mask[0] | (mask[1] << 8));
+    if ((control[0] & 0x01) && (held & (1u << logicalAddress_))) return true;
+    lastError_ = "the adapter has forgotten its CEC address";
+    return false;
+}
+
 bool CecDevice::ClaimAddressMask(uint16_t mask) {
     // 16-bit mask, little-endian; bit N means "ACK for logical address N".
     return WriteReg(kCecLogicalAddressMask,
@@ -220,7 +234,11 @@ bool CecDevice::AllocateLogicalAddress(uint8_t preferred) {
         // NACK -> nobody answered, so it is free.
         TxResult tx;
         SendFrame({Header(candidate, candidate)}, &tx);
-        if (!tx.accepted) continue;   // could not probe; try the next
+        // Could not probe, or probed and was never told the outcome. Neither
+        // says anything about the address, so neither counts as having asked:
+        // read as "somebody is there", which it was, a run of frames without a
+        // status moved this PC off an address nobody else was using.
+        if (!tx.sent && !tx.nacked) continue;
         ++asked;
         if (!tx.nacked) continue;     // somebody is there
 
@@ -507,6 +525,7 @@ void CecDevice::ForgetTelevision() {
     activePath_ = 0;
     activePathKnown_ = false;
     activePathAnswered_ = false;
+    screenUnsure_ = false;
     claimedTick_ = 0;
     requestedPath_ = 0;
     requestedKnown_ = false;
@@ -602,7 +621,7 @@ bool CecDevice::SendUserControl(uint8_t uiCommand, uint8_t target) {
     // expires. So the release is not a formality, it is what stops the volume
     // running away - and it has to be prompt. The normal 200ms inter-frame gap
     // was long enough for the TV to start repeating before the release landed.
-    if (!SendFrame({toTarget, 0x44, uiCommand})) return false;
+    if (!SendPressRetrying(uiCommand, target)) return false;
     Sleep(kUserControlReleaseMs);
     return SendFrame({toTarget, 0x45});
 }
@@ -940,6 +959,57 @@ bool CecDevice::AnswerQuery(const std::vector<uint8_t>& frame) {
     return true;
 }
 
+// Asking the television one thing used to throw away whatever else arrived
+// before the answer: its question about this PC's name, another PC's request
+// for the screen, and the release of a remote button, after which the next
+// press of that button looked like the same one still held. They are kept
+// instead and dealt with on the pump's next tick, rather than answered on the
+// spot, because some of these waits run to a deadline and an extra frame there
+// is time taken from it.
+constexpr size_t kMaxKept = 16;
+constexpr DWORD kKeptFreshMs = 3000;
+
+void CecDevice::KeepForLater(const std::vector<uint8_t>& frame) {
+    if (frame.size() < 2 || kept_.size() >= kMaxKept) return;
+    kept_.push_back({static_cast<uint32_t>(GetTickCount()), frame});
+}
+
+// Every 20ms, and once more at the deadline. A television answers a little over
+// 100ms after it is asked, so a coarser step noticed late, and an answer just
+// after the last look was not noticed at all, which read as a set with nothing
+// to say. That is what once made the volume slider vanish at random. Each look
+// is a single register read, so the finer step costs nothing that matters.
+bool CecDevice::WaitFor(
+    int timeoutMs, const std::function<bool(const std::vector<uint8_t>&)>& take) {
+    const DWORD start = GetTickCount();
+    std::vector<uint8_t> frame;
+    for (;;) {
+        while (ReceiveFrame(frame)) {
+            if (take(frame)) return true;
+        }
+        if (GetTickCount() - start >= static_cast<DWORD>(timeoutMs)) return false;
+        Sleep(20);
+    }
+}
+
+// The next frame to act on: anything kept first, so the order they arrived in
+// holds, then whatever the adapter has. A kept frame that has gone stale is
+// dropped, since a television stops waiting for an answer after a second and a
+// button pressed ten seconds ago is not wanted now. A release never goes stale:
+// it only ever lets go.
+bool CecDevice::NextFrame(std::vector<uint8_t>& frame) {
+    while (!kept_.empty()) {
+        const Kept next = std::move(kept_.front());
+        kept_.pop_front();
+        if (GetTickCount() - next.tick >= kKeptFreshMs && next.frame[1] != 0x45) {
+            continue;
+        }
+        frame = next.frame;
+        return true;
+    }
+    return ReceiveFrame(frame);
+}
+
 int CecDevice::ServicePending(int maxFrames) {
     // Non-blocking by design. This is what a timer calls, so it takes whatever
     // has already arrived and returns; it must never sit waiting on a bus that
@@ -951,7 +1021,7 @@ int CecDevice::ServicePending(int maxFrames) {
     // tick, a few hundred milliseconds away.
     int answered = 0;
     std::vector<uint8_t> frame;
-    for (int i = 0; i < maxFrames && ReceiveFrame(frame); ++i) {
+    for (int i = 0; i < maxFrames && NextFrame(frame); ++i) {
         // Spacing goes before the reply rather than after it, so a single
         // answer - which is the normal case - releases the lock immediately
         // instead of sleeping on it for no reason.
@@ -971,7 +1041,7 @@ int CecDevice::ServiceQueries(int durationMs) {
     // As a difference, so a deadline past the tick count's wrap is still in the
     // future rather than already gone.
     while (static_cast<LONG>(GetTickCount() - deadline) < 0) {
-        if (!ReceiveFrame(frame)) {
+        if (!NextFrame(frame)) {
             Sleep(80);
             continue;
         }
@@ -1021,7 +1091,14 @@ bool CecDevice::WakeAndClaimInput(bool watchForContest) {
     // what happens afterwards, so it is asked afterwards. On a set that answers
     // in 100ms this saves that much; on one that never answers it saves the
     // whole 1.2 seconds, and that is the set most in need of the frame.
-    if (!SendImageViewOn()) return false;
+    //
+    // Again if it fails, since a collision is no reason for the button that
+    // turns the TV on to do nothing, and neither frame is a toggle.
+    bool claimed = false;
+    for (int attempt = 0; attempt < 3 && !claimed; ++attempt) {
+        claimed = SendImageViewOn();
+    }
+    if (!claimed) return false;
 
     const PowerStatus before = QueryPowerStatus(1200);
     if (before == PowerStatus::On) {
@@ -1031,13 +1108,14 @@ bool CecDevice::WakeAndClaimInput(bool watchForContest) {
 
     // Standby, or a set that would not say - either way, assume it is waking.
     //
-    // <Active Source> is a broadcast statement about this device, and unlike
-    // <Standby> it is idempotent: repeating it costs a frame and risks nothing.
+    // Both frames again, and not only <Active Source>, because a set that was
+    // still on its way off can acknowledge <Image View On> and ignore it.
+    // Neither is a toggle, so repeating them costs a frame and risks nothing.
     // Two more, spaced, covers a television that takes anywhere from one to
     // four seconds to finish coming up.
     for (int attempt = 0; attempt < 2; ++attempt) {
         Sleep(1500);
-        SendActiveSource();
+        SendImageViewOn();
     }
     if (watchForContest) WatchForContest();
     return true;
@@ -1112,7 +1190,10 @@ bool CecDevice::SendFrame(const std::vector<uint8_t>& frame, TxResult* result) {
     // run in between; once the answer was left to arrive on its own, rapid
     // clicks cleared it away before anyone read it, and the readout never
     // updated. A TV's own questions could always have been lost the same way.
-    WriteReg(kCecTunnelingIrqFlags, {kIrqTxMask});
+    //
+    // Not sent at all if they cannot be cleared: the last frame's refusal would
+    // be read as this one's, and a <Standby> that arrived sent a second time.
+    if (!WriteReg(kCecTunnelingIrqFlags, {kIrqTxMask})) return false;
 
     if (!WriteReg(kCecTxMessageBuffer, frame)) return false;
     const uint8_t trigger =
@@ -1120,10 +1201,17 @@ bool CecDevice::SendFrame(const std::vector<uint8_t>& frame, TxResult* result) {
     if (!WriteReg(kCecTxMessageInfo, {trigger})) return false;
     tx.accepted = true;
 
+    int failedReads = 0;
     for (int elapsed = 0; elapsed <= 1000; elapsed += 25) {
         Sleep(25);
         std::vector<uint8_t> status;
-        if (!backend_.ReadDpcd(port_, kCecTxMessageInfo, 2, status)) break;
+        // The frame is already on its way, so one read that fails is no reason
+        // to stop looking for its outcome, and calling it lost would have the
+        // caller send it again. A dead link fails every time, and slowly.
+        if (!backend_.ReadDpcd(port_, kCecTxMessageInfo, 2, status)) {
+            if (++failedReads >= 3) break;
+            continue;
+        }
         const uint8_t txInfo = status[0];
         // Only the transmit bits decide whether this send is over. A frame
         // arriving mid-send sets the receive bit, and reading the whole byte
@@ -1265,7 +1353,11 @@ void CecDevice::NoteRouting(const std::vector<uint8_t>& frame) {
     // first is to send it again and the answer to the second is to stop and try
     // something else. The development TCL refuses <Standby> this way - reason
     // 00, "unrecognized opcode" - while answering everything else normally.
-    if (frame.size() >= 3 && frame[1] == 0x00) {
+    // Only the television's, and only a whole one. The one question asked of
+    // this is whether the set refused <Standby>, and the answer to a yes is to
+    // press its power-off key.
+    if (frame.size() == 4 && frame[1] == 0x00 &&
+        static_cast<uint8_t>(frame[0] >> 4) == kLogicalAddressTv) {
         lastAbortOpcode_ = frame[2];
         lastAbortTick_ = GetTickCount();
     }
@@ -1321,6 +1413,7 @@ void CecDevice::NoteRouting(const std::vector<uint8_t>& frame) {
             if (operands != 2) break;
             activePath_ = static_cast<uint16_t>((frame[2] << 8) | frame[3]);
             activePathKnown_ = true;
+            screenUnsure_ = false;
             claimedTick_ = GetTickCount();
             return;
         case 0x80:     // <Routing Change> [from][to]
@@ -1347,6 +1440,10 @@ void CecDevice::NoteRouting(const std::vector<uint8_t>& frame) {
             return;
     }
     ++malformedFrames_;
+    // Two of the Steam Deck's claims reached this PC in October with their
+    // address cut off. Nothing can be recorded from one, but the screen has
+    // moved, so a caller about to act on what was known before it can ask.
+    if (frame[1] == 0x82) screenUnsure_ = true;
 }
 
 bool CecDevice::SendKeepAlive(KeepAlive signal) {
@@ -1382,7 +1479,10 @@ PowerStatus CecDevice::WaitForStandby(int timeoutMs) {
     while (true) {
         std::vector<uint8_t> msg;
         while (ReceiveFrame(msg)) {
-            if (!IsTvPowerReport(msg)) continue;
+            if (!IsTvPowerReport(msg)) {
+                KeepForLater(msg);
+                continue;
+            }
             const auto reported = static_cast<PowerStatus>(msg[2]);
             // The spec provides a transitional state for exactly this, and a TV
             // reporting it has committed to powering down. Believed whenever
@@ -1447,14 +1547,17 @@ uint8_t CecDevice::QueryCecVersion(int timeoutMs) {
     if (!SendFrame({Header(logicalAddress_, kLogicalAddressTv), 0x9F})) {
         return 0;
     }
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 100) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            if (msg.size() >= 3 && msg[1] == 0x9E) return msg[2];
+    uint8_t version = 0;
+    WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        if (msg.size() == 3 && msg[1] == 0x9E &&
+            static_cast<uint8_t>(msg[0] >> 4) == kLogicalAddressTv) {
+            version = msg[2];
+            return true;
         }
-        Sleep(100);
-    }
-    return 0;
+        KeepForLater(msg);
+        return false;
+    });
+    return version;
 }
 
 bool CecDevice::QueryAudioStatus(uint8_t* status, int timeoutMs, bool* refused) {
@@ -1470,17 +1573,10 @@ bool CecDevice::QueryAudioStatus(uint8_t* status, int timeoutMs, bool* refused) 
     const uint8_t target = volumeTarget();
     if (!SendFrame({Header(logicalAddress_, target), 0x71})) return false;
 
-    // Checked every 20ms, and once more at the deadline, rather than every
-    // 100ms. The answer lands a little over 100ms after the question, so the
-    // coarse step noticed it up to 100ms late - and one arriving just after
-    // the last check was not noticed at all, which read as a set with nothing
-    // to say. That is what made the slider vanish at random. Each check is a
-    // single register read, so the finer step costs nothing that matters.
-    const DWORD start = GetTickCount();
-    for (;;) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            if (msg.size() >= 3 && msg[1] == 0x7A) {   // <Report Audio Status>
+    bool aborted = false;
+    const bool answered = WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        if (static_cast<uint8_t>(msg[0] >> 4) == target) {
+            if (msg.size() == 3 && msg[1] == 0x7A) {   // <Report Audio Status>
                 // Read straight off the buffer rather than through
                 // AnswerQuery, so this synchronous path records no news. It is
                 // the diagnostic; the live readout asks with AskAudioStatus
@@ -1488,37 +1584,52 @@ bool CecDevice::QueryAudioStatus(uint8_t* status, int timeoutMs, bool* refused) 
                 if (status) *status = msg[2];
                 return true;
             }
-            if (msg.size() >= 3 && msg[1] == 0x00 && msg[2] == 0x71) {
-                lastError_ = "the device answered <Feature Abort>";
-                if (refused) *refused = true;
-                return false;
+            if (msg.size() == 4 && msg[1] == 0x00 && msg[2] == 0x71) {
+                aborted = true;
+                return true;
             }
         }
-        if (GetTickCount() - start >= static_cast<DWORD>(timeoutMs)) break;
-        Sleep(20);
-    }
-    lastError_ = "no answer";
+        KeepForLater(msg);
+        return false;
+    });
+    if (answered && !aborted) return true;
+    if (refused) *refused = aborted;
+    lastError_ = aborted ? "the device answered <Feature Abort>" : "no answer";
     return false;
 }
 
 PowerStatus CecDevice::QueryPowerStatus(int timeoutMs) {
-    // <Give Device Power Status>
-    if (!SendFrame({Header(logicalAddress_, kLogicalAddressTv), 0x8F})) {
-        return PowerStatus::Unknown;
-    }
-
-    // Check before sleeping: a reply that is already queued should not cost a
-    // full poll interval to notice.
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 100) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            if (IsTvPowerReport(msg)) {
-                return static_cast<PowerStatus>(msg[2]);
-            }
+    // <Give Device Power Status>, asked again if it was refused or if the reply
+    // arrived in pieces. "Unknown" is acted on as a set that never answers, and
+    // for those <Standby> is sent on the chance that they are on, so one
+    // collision here used to be enough to send it to a TV that was off.
+    const std::vector<uint8_t> question = {
+        Header(logicalAddress_, kLogicalAddressTv), 0x8F};
+    const auto ask = [&] {
+        for (int attempt = 0;; ++attempt) {
+            TxResult tx;
+            if (SendFrame(question, &tx)) return true;
+            if (!tx.nacked || attempt >= kPressRetries) return false;
+            Sleep(kPressRetryMs);
         }
-        Sleep(100);
-    }
-    return PowerStatus::Unknown;
+    };
+    if (!ask()) return PowerStatus::Unknown;
+
+    PowerStatus status = PowerStatus::Unknown;
+    int repeats = 2;
+    WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        if (IsTvPowerReport(msg)) {
+            status = static_cast<PowerStatus>(msg[2]);
+            return true;
+        }
+        const bool cutShort =
+            static_cast<uint8_t>(msg[0] >> 4) == kLogicalAddressTv &&
+            (msg.size() == 1 || (msg.size() == 2 && msg[1] == 0x90));
+        if (cutShort && repeats-- > 0) return !ask();
+        KeepForLater(msg);
+        return false;
+    });
+    return status;
 }
 
 void CecDevice::NotePeer(const std::vector<uint8_t>& frame) {
@@ -1597,83 +1708,72 @@ PollAnswer CecDevice::Poll(uint8_t address) {
     // field logs, and each one was then asked four more questions, every one
     // waiting out its timeout with the CEC lock held.
     if (SendFrame({Header(logicalAddress_, address)}, &tx)) {
-        return PollAnswer::Present;
+        // An adapter can also finish a frame and set no outcome at all, which
+        // SendFrame lets pass. That is not somebody answering.
+        return tx.sent ? PollAnswer::Present : PollAnswer::Unknown;
     }
     return tx.nacked ? PollAnswer::Absent : PollAnswer::Unknown;
 }
 
 std::string CecDevice::AskName(uint8_t address, int timeoutMs) {
     if (!SendFrame({Header(logicalAddress_, address), 0x46})) return {};
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            if (msg.size() >= 3 && msg[1] == 0x47 &&
-                static_cast<uint8_t>(msg[0] >> 4) == address) {
-                std::string name;
-                for (size_t i = 2; i < msg.size() && name.size() < 14; ++i) {
-                    if (msg[i] >= 0x20 && msg[i] <= 0x7E) {
-                        name.push_back(static_cast<char>(msg[i]));
-                    }
-                }
-                return name;
-            }
+    std::string name;
+    WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        if (msg.size() < 3 || msg[1] != 0x47 ||
+            static_cast<uint8_t>(msg[0] >> 4) != address) {
             AnswerQuery(msg);
+            return false;
         }
-        Sleep(50);
-    }
-    return {};
+        for (size_t i = 2; i < msg.size() && name.size() < 14; ++i) {
+            if (msg[i] >= 0x20 && msg[i] <= 0x7E) {
+                name.push_back(static_cast<char>(msg[i]));
+            }
+        }
+        return true;
+    });
+    return name;
 }
 
 uint16_t CecDevice::AskWhere(uint8_t address, int timeoutMs) {
     if (!SendFrame({Header(logicalAddress_, address), 0x83})) return 0xFFFF;
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            // At its exact length, header, opcode, two bytes of address and
-            // the device type, like every other reader of this message: a
-            // floor let a torn frame through (see hard rules, section 9).
-            if (msg.size() == 5 && msg[1] == 0x84 &&
-                static_cast<uint8_t>(msg[0] >> 4) == address) {
-                return static_cast<uint16_t>((msg[2] << 8) | msg[3]);
-            }
-            AnswerQuery(msg);
+    uint16_t where = 0xFFFF;
+    WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        // At its exact length, header, opcode, two bytes of address and
+        // the device type, like every other reader of this message: a
+        // floor let a torn frame through (see hard rules, section 9).
+        if (msg.size() == 5 && msg[1] == 0x84 &&
+            static_cast<uint8_t>(msg[0] >> 4) == address) {
+            where = static_cast<uint16_t>((msg[2] << 8) | msg[3]);
+            return true;
         }
-        Sleep(50);
-    }
-    return 0xFFFF;
+        AnswerQuery(msg);
+        return false;
+    });
+    return where;
 }
 
 bool CecDevice::AskVendor(uint8_t address, int timeoutMs) {
     if (!SendFrame({Header(logicalAddress_, address), 0x8C})) return false;
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            // The answer is a broadcast, and NoteRouting has already passed it
-            // to whoever is keeping the list, so there is nothing to return but
-            // whether one came.
-            if (msg.size() >= 5 && msg[1] == 0x87 &&
-                static_cast<uint8_t>(msg[0] >> 4) == address) {
-                return true;
-            }
-            AnswerQuery(msg);
+    return WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        // The answer is a broadcast, and NoteRouting has already passed it
+        // to whoever is keeping the list, so there is nothing to return but
+        // whether one came.
+        if (msg.size() >= 5 && msg[1] == 0x87 &&
+            static_cast<uint8_t>(msg[0] >> 4) == address) {
+            return true;
         }
-        Sleep(50);
-    }
-    return false;
+        AnswerQuery(msg);
+        return false;
+    });
 }
 
 bool CecDevice::AskIfPeer(uint8_t address, int timeoutMs) {
     peerSeen_ = 0xFF;
     if (!SayHello(address)) return false;
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            AnswerQuery(msg);
-            if (peerSeen_ == address) return true;
-        }
-        Sleep(50);
-    }
-    return false;
+    return WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        AnswerQuery(msg);
+        return peerSeen_ == address;
+    });
 }
 
 bool CecDevice::AskPeerToTakeScreen(uint8_t address, int timeoutMs) {
@@ -1683,16 +1783,12 @@ bool CecDevice::AskPeerToTakeScreen(uint8_t address, int timeoutMs) {
     peerAsked_ = address;
     for (int attempt = 0; attempt < 3; ++attempt) {
         peerAnswer_ = 0;
-        if (SendAppMessage(address, kAppTakeScreen)) {
-            for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-                std::vector<uint8_t> msg;
-                while (ReceiveFrame(msg)) {
-                    AnswerQuery(msg);
-                    if (peerAnswer_ == kAppTaken) return true;
-                    if (peerAnswer_ == kAppRefused) return false;
-                }
-                Sleep(50);
-            }
+        if (SendAppMessage(address, kAppTakeScreen) &&
+            WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+                AnswerQuery(msg);
+                return peerAnswer_ == kAppTaken || peerAnswer_ == kAppRefused;
+            })) {
+            return peerAnswer_ == kAppTaken;
         }
     }
     return false;
@@ -1728,19 +1824,14 @@ bool CecDevice::AwaitActivePath(uint16_t path, int timeoutMs) {
         return activePathKnown_ && activePath_ == path &&
                static_cast<LONG>(claimedTick_ - start) >= 0;
     };
-    for (;;) {
-        std::vector<uint8_t> frame;
-        while (ReceiveFrame(frame)) {
-            // Answered, not merely read. A switch is the moment a television is
-            // most likely to ask this PC who it is, and a device that goes quiet
-            // while a set is enumerating it is one the set may drop.
-            const bool replied = AnswerQuery(frame);
-            if (onFrame_) onFrame_(frame, replied);
-            if (claimedSinceStart()) return true;
-        }
-        if (GetTickCount() - start >= static_cast<DWORD>(timeoutMs)) return false;
-        Sleep(30);
-    }
+    return WaitFor(timeoutMs, [&](const std::vector<uint8_t>& frame) {
+        // Answered, not merely read. A switch is the moment a television is
+        // most likely to ask this PC who it is, and a device that goes quiet
+        // while a set is enumerating it is one the set may drop.
+        const bool replied = AnswerQuery(frame);
+        if (onFrame_) onFrame_(frame, replied);
+        return claimedSinceStart();
+    });
 }
 
 bool CecDevice::AskWhoIsOnScreen(int timeoutMs) {
@@ -1758,25 +1849,22 @@ bool CecDevice::AskWhoIsOnScreen(int timeoutMs) {
     if (!SendBroadcast({Header(logicalAddress_, kLogicalAddressBroadcast), 0x85})) {
         return false;
     }
-    for (int elapsed = 0; elapsed < timeoutMs; elapsed += 50) {
-        std::vector<uint8_t> msg;
-        while (ReceiveFrame(msg)) {
-            // Answered by <Active Source>, and by <Routing Information>, which
-            // is what some sets send instead. Only in the shape NoteRouting
-            // believes - four bytes, broadcast - because that is where the
-            // answer is actually recorded. A torn frame with either opcode used
-            // to end the wait early and call it answered, and the caller then
-            // decided from what was known before the real answer arrived.
-            if (msg.size() == 4 &&
-                static_cast<uint8_t>(msg[0] & 0x0F) == kLogicalAddressBroadcast &&
-                (msg[1] == 0x82 || msg[1] == 0x81)) {
-                activePathAnswered_ = true;
-                return true;
-            }
+    activePathAnswered_ = WaitFor(timeoutMs, [&](const std::vector<uint8_t>& msg) {
+        // Answered by <Active Source>, and by <Routing Information>, which
+        // is what some sets send instead. Only in the shape NoteRouting
+        // believes - four bytes, broadcast - because that is where the
+        // answer is actually recorded. A torn frame with either opcode used
+        // to end the wait early and call it answered, and the caller then
+        // decided from what was known before the real answer arrived.
+        if (msg.size() == 4 &&
+            static_cast<uint8_t>(msg[0] & 0x0F) == kLogicalAddressBroadcast &&
+            (msg[1] == 0x82 || msg[1] == 0x81)) {
+            return true;
         }
-        Sleep(50);
-    }
-    return false;
+        KeepForLater(msg);
+        return false;
+    });
+    return activePathAnswered_;
 }
 
 bool FindCecPort(std::vector<std::unique_ptr<AuxBackend>>& backends,

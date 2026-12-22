@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <vector>
@@ -125,6 +126,13 @@ public:
     // Enables tunneling and claims the current logical address. Must be re-run
     // after any link drop - a sleep/wake cycle very likely clears both.
     bool Initialise();
+
+    // Whether the adapter still holds what Initialise() set. False means it
+    // does not answer on this port any more, or that it does and has forgotten:
+    // a cable pulled and put back, or another adapter in its place, comes up
+    // with tunnelling off and no logical address, and then sends whatever it is
+    // given while hearing nothing that comes back.
+    bool StillSetUp();
 
     // Polls the three playback addresses and claims the first unused one.
     // Anything that answers a poll already owns that address. Returns false
@@ -743,6 +751,9 @@ public:
     // cannot be told apart afterwards without it.
     uint16_t activePath() const { return activePath_; }
     bool activePathKnown() const { return activePathKnown_; }
+    // Whether something else has taken the screen since, in a frame that
+    // arrived without saying where it is. See NoteRouting.
+    bool screenUnsure() const { return screenUnsure_; }
 
     // Whether a frame has arrived claiming to come from this device's own
     // logical address, meaning another device has taken it. Cleared by the
@@ -844,6 +855,7 @@ private:
     uint16_t activePath_ = 0;
     bool activePathKnown_ = false;
     bool activePathAnswered_ = false;
+    bool screenUnsure_ = false;
     uint32_t claimedTick_ = 0;
     // And what was last asked for, which is a different thing: a device may
     // ignore <Set Stream Path>, and a television repeats it. Only OnScreen()
@@ -866,6 +878,20 @@ private:
     DisplayIdentity identity_;
     std::string osdName_ = DefaultOsdName();
     AudioNews audioNews_;
+
+    // Frames that arrived while one particular answer was being waited for.
+    // See KeepForLater.
+    struct Kept {
+        uint32_t tick;
+        std::vector<uint8_t> frame;
+    };
+    std::deque<Kept> kept_;
+    void KeepForLater(const std::vector<uint8_t>& frame);
+    // Hands every frame that arrives to `take`, until it says one was the
+    // answer or the time is up. Returns whether there was an answer.
+    bool WaitFor(int timeoutMs,
+                 const std::function<bool(const std::vector<uint8_t>&)>& take);
+    bool NextFrame(std::vector<uint8_t>& frame);
 
     std::string addressNote_;
     bool addressFromWindows_ = false;

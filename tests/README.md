@@ -1,18 +1,19 @@
 # Logic tests
 
-Seven small programs, each one a copy of a piece of real decision logic from the
-service with the hardware replaced by a script. They exist because every one of
-them caught a bug that reading the code had not, including bugs in the fix being
+Small programs that check one decision each, and a simulator that runs the whole
+service against a television made of code. They exist because every one of them
+caught a bug that reading the code had not, including bugs in the fix being
 written at the time.
 
-They are deliberately **copies, not links**. Each file restates the function it
-tests, so changing the service does not change the test, and the two drifting
-apart is itself the signal to look. Where a test disagrees with the service,
-read both before deciding which is wrong.
+Five of them (alloc, addressmove, port, devices, and recovery) are **copies, not
+links**. Each restates the function it tests, so changing the service does not
+change the test, and the two drifting apart is itself the signal to look. Where
+a test disagrees with the service, read both before deciding which is wrong. The
+rest use the real sources.
 
 ## Running them
 
-`run-tests.cmd` builds and runs all seven, finding Visual Studio itself, and
+`run-tests.cmd` builds and runs all but the simulator, finding Visual Studio itself, and
 exits non-zero if any check fails. Each test prints one line per check.
 
 To build one by hand, from a Visual Studio developer prompt:
@@ -72,16 +73,35 @@ cl /nologo /EHsc /std:c++17 /W3 pipe_test.cpp ..\CecService\PipeServer.cpp ^
   desktop. And which devices are asked their names, one a round, and when a
   remote button is a press rather than a held one's repeat, against the LG's
   Select that went unreleased on 2026-09-30.
-- **standby_test** - `WaitForStandby` against a scripted television, which is
-  hard rule 1 as code: standby believed whenever reported, "on" only from a
-  question asked 2.5 seconds or more after the command. The suspend path's
-  2.5-second wait therefore never says "on"; ten and five second waits still
-  see a set that ignored the command; an early "on" followed by silence is
-  unknown; and the deadline survives the tick count wrapping. Fails three ways
-  against the old rule, which is the bug it was written for. Also
-  `TvNeedsStandby`, whether a sleep or shutdown sends `<Standby>` at all: the
-  set's own answer over this service's record either way, the record when the
-  set will not say, and this service's own `<Standby>` from the last ten
-  seconds trusted without asking.
 - **pipe_test** - that a question on the read-only pipe is answered while a
-  command is still running on the command pipe. Links the real `PipeServer`.
+  command is still running on the command pipe, and that a client that connects
+  and says nothing, or never reads its answer, cannot hold up the rest. Links the
+  real `PipeServer`.
+- **panel_test** - the volume slider let go of while still moving, and the mouse
+  taken away in the middle of a drag. Links the real `VolumePanel`, made on a
+  desktop that is never shown.
+- **setup_test** - that "Remove everything" deletes this app's files and nothing
+  else, wherever it is run from. Includes the real `CecSetup.cpp` and works in a
+  folder of its own in the temp folder.
+
+## The simulator
+
+`sim/` builds the real `CecService.cpp`, `CecDevice.cpp`, and `PipeServer.cpp`
+against a simulated adapter, CEC bus, television, and other devices, with the
+clock running ten times as fast. Windows' power notices, the tray, sleep, and
+wake are played by the test. It keeps its settings under a registry key of its
+own and removes it afterwards. The television can be told to treat a second
+`<Standby>` as a toggle, to refuse it, to be slow, or never to answer, and the bus
+can refuse frames and cut them short.
+
+1. Run `tests\sim\build.cmd`.
+2. From Git Bash, `tests/sim/scenarios.sh` plays each named scenario. Most are a
+   fault that happened, or was found by the runs below.
+3. `tests/sim/fuzz.sh 1 200` plays 200 random sessions, and
+   `tests/sim/fuzz.sh 1 200 fuzz2` a wider kind, with other televisions, devices,
+   and bus faults. The number is the seed, so a session that fails can be played
+   again with `service_sim.exe fuzz2 <seed>`.
+
+A few sessions in a thousand end with the television in the wrong state, where
+two faults land together or the set never answers and was changed by its own
+remote. Read what happened before calling one a bug.

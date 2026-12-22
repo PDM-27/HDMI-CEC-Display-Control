@@ -41,10 +41,7 @@ private:
     // Claimed in Start(), served by Run(), closed in Stop(). Held open for the
     // life of the server so the name never briefly belongs to nobody.
     HANDLE pipe_ = nullptr;
-    // Kept because Stop() has to connect to this same name to unblock the
-    // listener, and there is now more than one name in play.
-    const wchar_t* name_ = nullptr;
-    volatile LONG stopping_ = 0;
+    HANDLE stop_ = nullptr;   // set by Stop(), waited on by Run()
 };
 
 }  // namespace cec

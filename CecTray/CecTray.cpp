@@ -500,6 +500,7 @@ void ReportUnreachable(const std::string& request) {
         request.find("prepare") != std::string::npos ||
         request.find("user-active") != std::string::npos ||
         request.find("screen-on") != std::string::npos ||
+        request.find("input-watch") != std::string::npos ||
         request.find("keep-awake") != std::string::npos) {
         return;
     }
@@ -661,19 +662,17 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             // A held-down button should not be able to build an unbounded
             // backlog the TV then has to work through after the click stops.
+            // Dropping a volume step costs the user a press.
             //
-            // A release is exempt, and that exemption is the point of the
-            // whole cap being written this way. Everything else here is a
-            // volume step: dropping one costs the user a press. Dropping a
-            // release leaves the TV repeating a key with nothing on screen
-            // still holding it down - the runaway-volume failure - and the
-            // retry that would fix it is another release, which a full queue
-            // would drop as well. The one message that must never be lost is
-            // also the one whose loss the queue cannot recover from.
-            if (request.find("release") == std::string::npos &&
-                pending_.size() >= kMaxPending) {
-                return false;
-            }
+            // Nothing else is dropped, because nothing else is sent again: a
+            // lost release leaves the TV repeating a key with nothing on
+            // screen still holding it down, and a lost word that somebody is
+            // at the PC leaves the TV off in front of them. None of them can
+            // build a backlog either.
+            const bool volumeStep = request.find("press-") != std::string::npos ||
+                                    request.find("volume-") != std::string::npos ||
+                                    request.find("set-volume") != std::string::npos;
+            if (volumeStep && pending_.size() >= kMaxPending) return false;
             // Asking twice for the same thing is not asking for it twice.
             //
             // Somebody who presses the hotkey again because the television has
@@ -684,6 +683,12 @@ public:
             // something it had already been told. One log caught exactly that.
             // A press that arrives after the queue has drained still gets its
             // own attempt, which is the retry a person actually means.
+            // The refresh a hover asks for is the same, as long as nothing has
+            // been queued since that it would have to show.
+            if (request == "STATUS-REFRESH" && !pending_.empty() &&
+                pending_.back() == request) {
+                return true;
+            }
             if (request.rfind("CMD tv-on", 0) == 0 ||
                 request.rfind("CMD switch-to", 0) == 0) {
                 for (const std::string& queued : pending_) {
@@ -1107,7 +1112,10 @@ std::vector<InputEntry> ParseInputs(const std::string& response) {
         // "no" is outside the fonts a menu can rely on. Words need none of
         // that, and this row is the one place a person is already looking.
         if (one.cannotSwitch) label += " (use remote)";
-        one.label.assign(label.begin(), label.end());
+        for (const char c : label) {
+            one.label += static_cast<unsigned char>(c);
+            if (c == '&') one.label += L'&';   // a menu takes one for itself
+        }
 
         // asleep is marked with a crescent in the menu's own mark column,
         // drawn below, rather than greyed - greying would read as "not
@@ -1682,7 +1690,7 @@ void PostVolumeReply(const std::string& reply) {
     if (at != std::string::npos) {
         level = static_cast<WPARAM>(atoi(reply.c_str() + at + 5));
         muted = StatusFlag(reply, "mute") ? 1 : 0;
-    } else if (reply == "OK refused") {
+    } else if (reply.rfind("OK refused", 0) == 0) {   // notes may follow it
         level = kVolumeRefused;
     }
     if (g_window) PostMessageW(g_window, kVolumeReadoutMessage, level, muted);
@@ -5799,6 +5807,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
                 return 0;
             }
             if (wParam == kVolumeUnknown) {
+                // Whatever the last burst was to be checked against is let go
+                // with the answer that would have done it. Kept, it was held
+                // against the next answer to come, by which time the volume
+                // may have been changed some other way, and two of those had
+                // the knob give up on levels for the session.
+                g_burst.checkTarget = -1;
+                g_burst.rebasePending = false;
                 // Silence while the level is still being fetched ahead of any
                 // key: asked again shortly, and not held against the set.
                 if (g_warmTriesLeft > 0 && !g_follow.baseKnown) {
@@ -5998,6 +6013,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
 
         case kServiceGoneMessage:
             SetServiceDown(!ServiceIsRunning());
+            if (ServiceIsRunning()) {
+                // Running, and still busy after five seconds of waiting: most
+                // often an input switch, which can take longer than that.
+                ShowBalloon(L"Nothing happened",
+                            L"The background service is busy with the TV. Try "
+                            L"again in a few seconds.",
+                            NIIF_WARNING);
+                return 0;
+            }
             ShowBalloon(L"Nothing happened",
                         L"The background service is not running, so that "
                         L"command went nowhere. Right-click the tray icon and "

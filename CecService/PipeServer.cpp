@@ -26,15 +26,43 @@ bool BuildSecurity(SECURITY_ATTRIBUTES& attributes,
     return true;
 }
 
+// How long a client has to send its request once connected, and to take its
+// answer. The tray does both at once.
+constexpr DWORD kClientMs = 3000;
+
+// Waits for something begun on the pipe, and gives up on it after `ms`. Returns
+// whether it finished, and how much it moved.
+//
+// Every wait on a client has a limit because the pipe serves one at a time. A
+// program that connected and then said nothing - frozen, stopped in a debugger,
+// or simply badly written - used to hold it for as long as it lived, and every
+// button in the tray, the hotkey, and the report that a person is at the PC
+// went nowhere until it was closed.
+bool Finish(HANDLE pipe, BOOL begun, OVERLAPPED& work, DWORD ms, DWORD& moved) {
+    moved = 0;
+    if (!begun && GetLastError() != ERROR_IO_PENDING) return false;
+    if (WaitForSingleObject(work.hEvent, ms) != WAIT_OBJECT_0) {
+        CancelIoEx(pipe, &work);
+    }
+    // Waits for the cancelled one too, which must be over before `work` is used
+    // again.
+    return GetOverlappedResult(pipe, &work, &moved, TRUE) != FALSE;
+}
+
 }  // namespace
 
-PipeServer::~PipeServer() { Stop(); }
+PipeServer::~PipeServer() {
+    Stop();
+    if (stop_) CloseHandle(stop_);
+}
 
 bool PipeServer::Start(const wchar_t* name, Handler handler,
                        const std::function<void(const char*)>& log) {
     handler_ = std::move(handler);
     log_ = log;
-    stopping_ = 0;
+    if (!stop_) stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_) return false;
+    ResetEvent(stop_);
 
     // Created here, on the caller's thread, and handed to the listener rather
     // than created twice.
@@ -54,9 +82,8 @@ bool PipeServer::Start(const wchar_t* name, Handler handler,
         if (log_) log_("pipe: could not build security descriptor");
         return false;
     }
-    name_ = name;
     pipe_ = CreateNamedPipeW(
-        name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
             PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES, kPipeMaxMessage, kPipeMaxMessage, 0,
@@ -93,13 +120,7 @@ void PipeServer::Stop() {
         }
         return;
     }
-    InterlockedExchange(&stopping_, 1);
-
-    // Unblock ConnectNamedPipe by connecting to it once ourselves.
-    HANDLE poke = CreateFileW(name_, GENERIC_READ | GENERIC_WRITE, 0,
-                              nullptr, OPEN_EXISTING, 0, nullptr);
-    if (poke != INVALID_HANDLE_VALUE) CloseHandle(poke);
-
+    SetEvent(stop_);
     WaitForSingleObject(thread_, 3000);
     CloseHandle(thread_);
     thread_ = nullptr;
@@ -129,34 +150,58 @@ void PipeServer::Run() {
 
     std::vector<char> buffer(kPipeMaxMessage);
 
-    while (!stopping_) {
+    const HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!finished) return;
+
+    for (;;) {
         // Blocks here while idle, which is the whole point - no polling.
-        const BOOL connected = ConnectNamedPipe(pipe, nullptr) ||
-                               GetLastError() == ERROR_PIPE_CONNECTED;
-        if (stopping_) break;
+        OVERLAPPED work = {};
+        work.hEvent = finished;
+        ResetEvent(finished);
+        if (!ConnectNamedPipe(pipe, &work) &&
+            GetLastError() == ERROR_IO_PENDING) {
+            const HANDLE waits[] = {stop_, finished};
+            const DWORD woken =
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (woken == WAIT_OBJECT_0) CancelIoEx(pipe, &work);
+            DWORD none = 0;
+            GetOverlappedResult(pipe, &work, &none, TRUE);
+        }
+        if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
 
-        if (connected) {
-            DWORD read = 0;
-            if (ReadFile(pipe, buffer.data(),
-                         static_cast<DWORD>(buffer.size() - 1), &read, nullptr) &&
-                read > 0) {
-                std::string request(buffer.data(), read);
-                while (!request.empty() &&
-                       (request.back() == '\n' || request.back() == '\r')) {
-                    request.pop_back();
-                }
+        // One that did not connect after all fails the read, and goes round.
+        DWORD moved = 0;
+        if (Finish(pipe,
+                   ReadFile(pipe, buffer.data(),
+                            static_cast<DWORD>(buffer.size() - 1), nullptr, &work),
+                   work, kClientMs, moved) &&
+            moved > 0) {
+            std::string request(buffer.data(), moved);
+            while (!request.empty() &&
+                   (request.back() == '\n' || request.back() == '\r')) {
+                request.pop_back();
+            }
 
-                std::string response =
-                    handler_ ? handler_(request) : std::string("ERR no handler");
-                response += '\n';
-                DWORD written = 0;
-                WriteFile(pipe, response.data(),
-                          static_cast<DWORD>(response.size()), &written, nullptr);
-                FlushFileBuffers(pipe);
+            std::string response =
+                handler_ ? handler_(request) : std::string("ERR no handler");
+            response += '\n';
+            // The answer, then a read that ends when the client has it and
+            // closes its end. Disconnecting sooner would throw away whatever
+            // the client had not read yet.
+            if (Finish(pipe,
+                       WriteFile(pipe, response.data(),
+                                 static_cast<DWORD>(response.size()), nullptr,
+                                 &work),
+                       work, kClientMs, moved)) {
+                Finish(pipe,
+                       ReadFile(pipe, buffer.data(),
+                                static_cast<DWORD>(buffer.size()), nullptr, &work),
+                       work, kClientMs, moved);
             }
         }
         DisconnectNamedPipe(pipe);
     }
+    CloseHandle(finished);
 }
 
 }  // namespace cec

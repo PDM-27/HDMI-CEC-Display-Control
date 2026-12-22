@@ -687,6 +687,22 @@ void VolumePanel::BeginHold(int index) {
     Invalidate(index);
 }
 
+// Always sends, whatever the rate limit says. The level the pointer was left on
+// is the one that was meant, and dropping it because it came too soon after the
+// last would leave the volume somewhere nobody chose.
+//
+// It did just that until 1.0.3: letting go released the mouse first, which
+// ended the drag before the code that sends the final level had looked.
+//
+// Unless the slider has gone. With no track, every x maps to 0, and a readout
+// withdrawn mid-drag must not become a command to silence the television.
+void VolumePanel::EndDrag(int level) {
+    if (!draggingSlider_) return;
+    if (readoutKnown()) SendLevel(level, true);
+    draggingSlider_ = false;
+    if (sender_) sender_("volume-settled");
+}
+
 void VolumePanel::EndHold() {
     if (held_ < 0) return;
     const int was = held_;
@@ -1290,25 +1306,11 @@ LRESULT CALLBACK VolumePanel::Proc(HWND window, UINT message, WPARAM wParam,
             return 0;
         case WM_LBUTTONUP:
             if (panel) {
+                // Before the capture is let go, which says so at once by
+                // WM_CAPTURECHANGED, and that ends whatever is going on.
+                panel->EndDrag(panel->LevelAtX(GET_X_LPARAM(lParam)));
                 if (GetCapture() == window) ReleaseCapture();
-                if (panel->draggingSlider_) {
-                    // Always sent, whatever the rate limit says. The level the
-                    // pointer was left on is the one that was meant, and
-                    // dropping it because it arrived too soon after the last
-                    // would leave the volume somewhere nobody chose.
-                    //
-                    // Unless the slider has gone. With no track, every x maps
-                    // to 0, and a readout withdrawn mid-drag must not become a
-                    // command to silence the television.
-                    POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                    if (panel->readoutKnown()) {
-                        panel->SendLevel(panel->LevelAtX(point.x), true);
-                    }
-                    panel->draggingSlider_ = false;
-                    if (panel->sender_) panel->sender_("volume-settled");
-                } else {
-                    panel->EndHold();
-                }
+                panel->EndHold();
                 panel->LoadDeferredOutputs();
             }
             return 0;
@@ -1356,7 +1358,7 @@ LRESULT CALLBACK VolumePanel::Proc(HWND window, UINT message, WPARAM wParam,
             // Capture can be taken away, and neither a hold nor a drag may
             // outlive it.
             if (panel) {
-                panel->draggingSlider_ = false;
+                panel->EndDrag(panel->readoutLevel_);
                 panel->EndHold();
             }
             return 0;

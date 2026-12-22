@@ -549,24 +549,28 @@ void ClearUserTraces(HKEY hive) {
 
 // ---------------------------------------------------------------- removal
 
-bool DeleteDirectory(const std::wstring& dir) {
-    WIN32_FIND_DATAW found = {};
-    HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &found);
-    if (search != INVALID_HANDLE_VALUE) {
-        do {
-            const std::wstring name = found.cFileName;
-            if (name == L"." || name == L"..") continue;
-            const std::wstring full = dir + L"\\" + name;
-            if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                DeleteDirectory(full);
-            } else {
-                SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(full.c_str());
-            }
-        } while (FindNextFileW(search, &found));
-        FindClose(search);
+// Deletes this app's own files from a folder, and the folder if that leaves it
+// empty. Returns whether the files are gone.
+//
+// Only ever by name. This used to delete the folder with everything in it, and
+// which folder came from where the uninstaller was running: a copy of it on the
+// desktop, or CecSetup.exe run from Downloads with /uninstall, took the whole
+// desktop or Downloads folder with it, and followed links out of it too.
+bool DeleteOwnFiles(const std::wstring& dir,
+                    std::initializer_list<const wchar_t*> names) {
+    bool gone = true;
+    for (const wchar_t* name : names) {
+        // An exe that was in use during an update was renamed aside, and so is
+        // the log when it is full.
+        for (const wchar_t* suffix : {L"", L".old"}) {
+            const std::wstring path = dir + L"\\" + name + suffix;
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(path.c_str());
+            if (FileExists(path)) gone = false;
+        }
     }
-    return RemoveDirectoryW(dir.c_str()) != FALSE;
+    if (gone) RemoveDirectoryW(dir.c_str());
+    return gone;
 }
 
 // ---------------------------------------------------------------- worker
@@ -702,7 +706,7 @@ DWORD WINAPI RemoveWorker(LPVOID parameter) {
     if (everythingGone) {
         Report(window, 85, L"Cleaning up...");
         const std::wstring logs = KnownFolder(FOLDERID_ProgramData);
-        if (!logs.empty()) DeleteDirectory(logs + L"\\CecService");
+        if (!logs.empty()) DeleteOwnFiles(logs + L"\\CecService", {L"service.log"});
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, kServiceSettingsKey);
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, kArpKey);
 
@@ -1108,7 +1112,9 @@ int FinishRemoval(int argc, wchar_t** argv) {
     // The process handle can close a moment before Windows releases the image.
     bool removed = false;
     for (int attempt = 0; attempt < 40 && !removed; ++attempt) {
-        removed = DeleteDirectory(dir);
+        // CecTest.exe is not installed, but a build from source puts it there.
+        removed = DeleteOwnFiles(
+            dir, {kServiceExe, kTrayExe, kUninstallExe, L"CecTest.exe"});
         if (!removed) Sleep(250);
     }
     if (!removed) {
@@ -1151,14 +1157,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // The folder picker is a COM object owned by this thread.
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // The uninstaller works from where it is, not from where a fresh install
-    // would go, so it stays correct when the location was changed at install
-    // time. A reinstall defaults to the recorded location for the same reason.
-    if (g_uninstallMode) {
-        g_installDir = ParentOf(OwnPath());
-    } else {
-        const std::wstring recorded = RecordedInstallDir();
-        g_installDir = recorded.empty() ? DefaultInstallDir() : recorded;
+    // Where the last install put itself, for a reinstall and a removal alike,
+    // so both stay correct when the location was changed at install time and
+    // wherever this copy happens to be run from. With no record, an
+    // uninstaller can only go by where it is.
+    g_installDir = RecordedInstallDir();
+    if (g_installDir.empty()) {
+        g_installDir = g_uninstallMode ? ParentOf(OwnPath()) : DefaultInstallDir();
     }
 
     if (g_uninstallMode && !ServiceExists() &&

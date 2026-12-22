@@ -114,6 +114,30 @@ int main() {
     Expect(secondOnSame.load() >= 1900,
            "a question on the command pipe waits for the command");
 
+    // A client that connects and never says anything, and one that asks and
+    // never takes its answer. Each is given a few seconds, then put out.
+    HANDLE silent = CreateFileW(kFastName, GENERIC_READ | GENERIC_WRITE, 0,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    Expect(silent != INVALID_HANDLE_VALUE, "a silent client connected");
+    Expect(Ask(kFastName, "STATUS") == "OK attached=1",
+           "the next client is served all the same");
+    CloseHandle(silent);
+
+    HANDLE deaf = CreateFileW(kFastName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    DWORD wrote = 0;
+    WriteFile(deaf, "STATUS\n", 7, &wrote, nullptr);
+    Expect(Ask(kFastName, "STATUS") == "OK attached=1",
+           "and after one that never reads its answer");
+    CloseHandle(deaf);
+
+    // Every answer arrives whole, however quickly the questions come.
+    int whole = 0;
+    const DWORD t3 = GetTickCount();
+    for (int i = 0; i < 500; ++i) whole += Ask(kFastName, "STATUS") == "OK attached=1";
+    std::printf("  500 round trips: %lums\n", GetTickCount() - t3);
+    Expect(whole == 500, "500 questions in a row, 500 whole answers");
+
     slow.Stop();
     fast.Stop();
     Expect(true, "both servers stopped cleanly");

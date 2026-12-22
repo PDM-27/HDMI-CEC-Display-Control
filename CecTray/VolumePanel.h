@@ -204,6 +204,8 @@ private:
     // follow, so every path that can end a hold routes through EndHold.
     void BeginHold(int index);
     void EndHold();
+    // Ends a drag of the slider at this level. Nothing if none is going on.
+    void EndDrag(int level);
 
     HWND window_ = nullptr;
 

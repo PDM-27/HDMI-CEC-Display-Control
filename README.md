@@ -74,7 +74,7 @@ the CEC tunnelling registers (DPCD 0x3000 to 0x3021) directly.
 | `CecSetup` | A single-file installer and uninstaller, with the service and tray app built into it. |
 | `CecTest/CecDevice.*` | The CEC protocol over DPCD, shared by all of the above. |
 | `CecTest/NvidiaBackend.*`, `AmdBackend.*`, `IntelBackend.*` | AUX access through NVAPI, AMD ADL, and Intel IGCL. |
-| `tests/` | Logic tests: copies of the service's decisions run against scripted hardware. |
+| `tests/` | Logic tests, and a simulator that runs the real service against a simulated TV. |
 
 ## Building
 

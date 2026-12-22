@@ -262,11 +262,6 @@ void LoadSettings() {
     g_settings.diagnosePower = ReadFlag(L"DiagnosePower", false);
     g_settings.logCecTraffic = ReadFlag(L"LogCecTraffic", false);
 
-    // Read here with everything else, so that a word learned by one start is in
-    // hand at the preshutdown of the next, which re-reads all of this.
-    g_shutdownWords.restart = SplitWords(ReadWideText(L"ShutdownWordRestart"));
-    g_shutdownWords.powerOff = SplitWords(ReadWideText(L"ShutdownWordPowerOff"));
-
     DWORD settle = 0;
     DWORD size = sizeof(settle);
     if (RegGetValueW(HKEY_LOCAL_MACHINE, kSettingsKey, L"SuspendSettleMs",
@@ -274,6 +269,16 @@ void LoadSettings() {
         settle <= 10000) {
         g_settings.suspendSettleMs = settle;
     }
+}
+
+// Read at start and again at the shutdown that needs them, and nowhere else.
+// They used to be part of LoadSettings, which the pipe, the display thread, and
+// the control handler all call when they please, and replacing two lists of
+// strings from several threads at once is how a service crashes. The settings
+// above are single flags and numbers and come to no harm.
+void LoadShutdownWords() {
+    g_shutdownWords.restart = SplitWords(ReadWideText(L"ShutdownWordRestart"));
+    g_shutdownWords.powerOff = SplitWords(ReadWideText(L"ShutdownWordPowerOff"));
 }
 
 // ---------------------------------------------------------------- logging
@@ -474,11 +479,29 @@ std::atomic<uint16_t> g_ownAddress{0};
 // pipe fetched that stale copy faster and changed nothing anybody could see.
 std::atomic<int32_t> g_onScreenPath{-1};
 
-// When the tray last reported real keyboard or mouse input, and zero when it
-// has reported none since the last <Standby> this service sent. The tray is
-// the only part of this that can see input at all: a service in Session 0 has
-// no desktop to watch.
+// When the tray last reported real keyboard or mouse input. The tray is the
+// only part of this that can see input at all: a service in Session 0 has no
+// desktop to watch.
 std::atomic<DWORD> g_userActiveTick{0};
+
+// When Windows last turned the screen off, and on.
+std::atomic<DWORD> g_screenOffTick{0};
+std::atomic<DWORD> g_screenOnTick{0};
+
+// Whether a person has turned up since the screen went off.
+//
+// The tray says so once and then stops watching, so the answer has to be kept
+// for whoever needs it, and it often arrives before anyone does. Turning the TV
+// off is not over when <Standby> is sent: the set is then asked until it says
+// it is off, which takes seconds, and only then is it recorded as this
+// service's doing. A mouse moved in those seconds was reported, found nothing
+// waiting for it, and was forgotten, and the TV stayed off with somebody
+// sitting in front of it. Seen four times on the desktop between 2026-12-08 and
+// 2026-12-21, each with the screen back one to three seconds after <Standby>.
+bool PersonSinceScreenOff() {
+    const DWORD seen = g_userActiveTick.load();
+    return seen && static_cast<LONG>(seen - g_screenOffTick.load()) >= 0;
+}
 
 // When the tray last reported the screen coming on. Its presence is the whole
 // point: it says a tray is there to answer the question of who woke it.
@@ -488,6 +511,7 @@ std::atomic<DWORD> g_trayScreenOnTick{0};
 // routing frame is where this service learns it no longer owns the TV.
 bool DisplayOwnsStandby();
 void SetDisplayOwnsStandby(bool owned);
+void TvTurnedOn();
 
 // One line per routing frame, always, whatever LogCecTraffic says. Diagnostics
 // for two devices on one TV: which input the TV and the other devices say is on
@@ -1389,6 +1413,7 @@ bool PowerDownStarted();
 // ordering exists to prevent - in which a suspend could take the lock, read the
 // old value, and send a second <Standby>.
 void SetDisplayOwnsStandby(bool owned);
+void TvTurnedOn();
 
 // Defined with the remote-key handling further down. Declared here because the
 // observer is installed wherever the CEC device is built, which is above it.
@@ -1676,11 +1701,18 @@ public:
             // Any future retry here must first confirm the TV is still on.
             Log("<Standby> sent (%lums, 0x3004=0x%02X)", GetTickCount() - start,
                 tx.irqFlags);
-            lastStandbySentTick_ = GetTickCount();
-            // Anything the tray reports from here on is input that happened
-            // after the television was told to switch off, which is what tells
-            // a person apart from the set's own signal dropping.
-            g_userActiveTick = 0;
+            NoteStandbySent();
+            return true;
+        }
+        // The frame went to the adapter and its outcome never came back. It has
+        // most likely been delivered, so sending it again is the blind retry
+        // hard rule 1 forbids: in a simulation of exactly this, the second one
+        // turned the TV back on as the PC went to sleep. Every caller asks the
+        // set afterwards, and that answer decides whether there is a retry.
+        if (tx.accepted && !tx.nacked && !tx.lineError) {
+            Log("<Standby> sent, outcome unknown (%s); not sent again",
+                device_->lastError().c_str());
+            NoteStandbySent();
             return true;
         }
         Log("standby failed (%s, 0x3004=0x%02X); reinitialising",
@@ -1690,12 +1722,58 @@ public:
         // the announce, which on a dead link can take several seconds - time
         // the machine does not give us while suspending. Reclaiming the logical
         // address is two DPCD writes and is enough to get a frame out.
-        if (device_ && device_->Initialise() && device_->SendStandby()) {
-            Log("<Standby> sent after reinitialise (%lums)", GetTickCount() - start);
-            lastStandbySentTick_ = GetTickCount();
-            return true;
+        for (int attempt = 0; attempt < 3 && device_; ++attempt) {
+            if (!device_->Initialise()) break;
+            if (device_->SendStandby(&tx) ||
+                (tx.accepted && !tx.nacked && !tx.lineError)) {
+                Log("<Standby> sent after reinitialise (%lums)",
+                    GetTickCount() - start);
+                NoteStandbySent();
+                return true;
+            }
         }
         Log("standby FAILED after %lums", GetTickCount() - start);
+        return false;
+    }
+
+    // A television that has been off has to be told who is there when it comes
+    // back, so an announce made before it went off is no longer a fresh one.
+    void NoteStandbySent() {
+        lastStandbySentTick_ = GetTickCount();
+        lastAnnounceTick_ = 0;
+    }
+
+    // Whether there is a CEC port and it takes writes, finding it again if not.
+    //
+    // A port found earlier can stop working while this service still holds it:
+    // the Steam Deck's does once the picture goes, and an NVIDIA port does when
+    // the TV or the adapter is unplugged and comes back under another number.
+    // Only the screen-off path used to check, so a sleep, a shutdown, or the
+    // tv-on shortcut went on talking to a port that was gone. On 2026-12-20 an
+    // adapter was swapped, the PC slept 25 seconds later, and the TV was left
+    // on. The two writes that set the adapter up are the check, and harmless
+    // when they succeed, since they only restate what is already set.
+    //
+    // quick finds the port and claims the address this PC already had, for a
+    // sleep, which has a deadline. The full way reads the TV's EDID and
+    // announces.
+    bool PortAnswers(const char* phase, bool quick = false) {
+        std::lock_guard<std::recursive_timed_mutex> guard(mutex_);
+        if (device_ && device_->Initialise()) return true;
+        if (device_) {
+            Log("%s: the adapter stopped answering (%s); finding it again", phase,
+                device_->lastError().c_str());
+        }
+        ReleaseDevice();
+        lastAnnounceTick_ = 0;   // whatever is found has to be told again
+        // Twice, because a link that has only just come back can fail once.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (quick ? AcquireDevice() && device_->Initialise() : Attach()) {
+                return true;
+            }
+        }
+        if (device_) lastError_ = device_->lastError();
+        ReleaseDevice();
         return false;
     }
 
@@ -1737,14 +1815,18 @@ public:
         // "standby FAILED" - on the Deck, left away from any television for
         // three days, at every one of its three-hourly sleeps, where nothing
         // had failed at all.
-        if (!device_) {
+        if (!device_ || !PortAnswers("sleep", true)) {
             Log("sleep: no TV is attached; nothing sent");
             return;
         }
         // Asked from what the bus has already said, never by asking the bus:
         // this path has a deadline. A set that has said nothing counts as
         // showing this PC, which is the single-device case and how this
-        // behaved before.
+        // behaved before. The one exception is a device that took the screen in
+        // a frame cut short, where what the bus has said is known to be out of
+        // date: turning the TV off under somebody watching the Apple TV is
+        // worth a moment to avoid.
+        if (device_->screenUnsure()) device_->AskWhoIsOnScreen(400);
         if (!device_->OnScreen()) {
             Log("sleep: the TV is showing another input; left alone");
             return;
@@ -1885,7 +1967,7 @@ public:
         const DWORD start = GetTickCount();
         // As for sleep: no television, so nothing failed. See
         // SendStandbyAndSettle.
-        if (!device_) {
+        if (!device_ || !PortAnswers("standby")) {
             Log("no TV is attached; nothing sent");
             return false;
         }
@@ -2195,31 +2277,15 @@ public:
     bool SendStandbyForDisplayOff() {
         std::lock_guard<std::recursive_timed_mutex> guard(mutex_);
         const DWORD start = GetTickCount();
-        if (!device_ && !Attach()) {
-            Log("display off: not attached (%s); leaving the TV alone",
-                lastError_.c_str());
-            return false;
-        }
-
         // On the Steam Deck the port found earlier stops accepting writes once
         // the picture goes, and stays that way: every display-off <Standby>
         // failed at 0ms with "AUX write failed (ADL -1)", and so did a sleep
         // minutes later on the same device, while a port found afresh with the
-        // display already off worked first time. So the two writes that set
-        // the adapter up are made here as a check - harmless when they succeed,
-        // since they only restate what is already set - and a failure means
-        // finding the port again before anything is sent. The fresh port has
-        // to announce, so the earlier announce no longer counts as fresh.
-        if (!device_->Initialise()) {
-            Log("display off: the adapter stopped answering (%s); attaching again",
-                device_->lastError().c_str());
-            ReleaseDevice();
-            lastAnnounceTick_ = 0;
-            if (!Attach()) {
-                Log("display off: not attached (%s); leaving the TV alone",
-                    lastError_.c_str());
-                return false;
-            }
+        // display already off worked first time. See PortAnswers.
+        if (!PortAnswers("display off")) {
+            Log("display off: not attached (%s); leaving the TV alone",
+                lastError_.c_str());
+            return false;
         }
 
         // A sleep or shutdown that has already begun owns the television. Seen
@@ -2292,6 +2358,14 @@ public:
         if (before == cec::PowerStatus::Standby ||
             before == cec::PowerStatus::TransitioningToStandby) {
             Log("display off: the TV is already off; left alone");
+            return false;
+        }
+
+        // Asking took up to a second and a half, and a hand on the mouse in
+        // that time means the TV is wanted after all. This is the last look:
+        // what comes back later is dealt with once the set is off.
+        if (!DisplayStillOff()) {
+            Log("display came back before <Standby> was sent; TV left on");
             return false;
         }
 
@@ -2407,7 +2481,10 @@ public:
     // Each attempt takes the lock on its own.
     void SendPowerOnWithRetry(HANDLE cancelEvent) {
         for (int attempt = 0; attempt < 4; ++attempt) {
-            if (SendPowerOn(true, attempt > 0)) return;
+            if (SendPowerOn(true, attempt > 0)) {
+                MakeSureItWoke(cancelEvent);
+                return;
+            }
             // A frame the adapter could not get acknowledged says nothing about
             // whether the television heard it, and this is the moment a set is
             // least able to answer: it is waking, which takes it seconds, and
@@ -2434,6 +2511,37 @@ public:
         // not hold it, and the string may be being written meanwhile.
         Log("power-on gave up (%s); the TV may be left off with the PC awake",
             LastError().c_str());
+    }
+
+    // Asks a television on again if it may have been too busy going off to hear
+    // the first time.
+    //
+    // Somebody who moves the mouse as the screen goes dark has the set told off
+    // and on within a second or two. A set takes about three to go off, and one
+    // that ignores <Image View On> on the way down still acknowledges it, so
+    // the log said the TV was on while it finished switching itself off. It is
+    // asked once it has had time to finish, since until then some sets say "on"
+    // whatever they are doing. Nothing is waited for, and nothing sent, when
+    // the last <Standby> was not moments ago, which is nearly always.
+    void MakeSureItWoke(HANDLE cancelEvent) {
+        DWORD offAt = 0;
+        {
+            std::lock_guard<std::recursive_timed_mutex> guard(mutex_);
+            offAt = lastStandbySentTick_;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const DWORD since = GetTickCount() - offAt;
+            if (!offAt || since >= kOwnStandbyTrustMs + 5000) return;
+            const DWORD wait = attempt ? 3000 : since < 5000 ? 5000 - since : 0;
+            if (cancelEvent &&
+                WaitForSingleObject(cancelEvent, wait) == WAIT_OBJECT_0) {
+                return;
+            }
+            if (PowerDownStarted() || DisplayStillOff() || TvIsAwake()) return;
+            Log("the TV was still turning off when it was asked to turn on; "
+                "asking again");
+            SendPowerOn(true, true);
+        }
     }
 
     // Why the last attach or power-on went wrong, for a caller's closing line.
@@ -2604,7 +2712,10 @@ public:
         // The arrival is handed on to the address recheck, which Windows' copy
         // of the EDID may still need a minute of, exactly as for an arrival
         // with a device in hand.
-        if (Attach()) g_displayArrived = true;
+        if (Attach()) {
+            attachedOnArrival_ = true;
+            g_displayArrived = true;
+        }
     }
 
     // A display arriving is the one moment this PC's place in the topology can
@@ -2626,6 +2737,25 @@ public:
         }
         const DWORD now = GetTickCount();
         if (g_displayArrived.exchange(false)) {
+            // First whether the adapter is still the one that was set up. A
+            // cable pulled and put back, or another adapter in its place,
+            // usually comes back with the same address and so looked like
+            // nothing had happened, while the port was either gone or deaf.
+            // Handed to the search for a port, which attaches from scratch and
+            // tries for a minute. Not asked again straight after that attach,
+            // or an adapter that will not read these back would go round and
+            // round.
+            const bool justAttached = attachedOnArrival_;
+            attachedOnArrival_ = false;
+            if (!justAttached && !device_->StillSetUp()) {
+                Log("a display arrived and the adapter needs setting up again "
+                    "(%s)", device_->lastError().c_str());
+                ReleaseDevice();
+                lastAnnounceTick_ = 0;
+                recheckUntilTick_ = 0;
+                g_displayArrived = true;
+                return;
+            }
             // A second arrival inside a window simply starts it again, which is
             // what moving a cable twice in quick succession looks like.
             recheckUntilTick_ = now + kAddressRecheckMs;
@@ -3492,7 +3622,9 @@ public:
     // owed one either way.
     std::string SwitchTo(uint16_t port) {
         std::lock_guard<std::recursive_timed_mutex> guard(mutex_);
-        if (!device_) return "ERR not attached to a CEC port";
+        if (!device_ || !PortAnswers("switching input")) {
+            return "ERR not attached to a CEC port";
+        }
 
         // This PC is a special case with no message involved: it claims the
         // screen for itself, which is what every wake does.
@@ -3501,9 +3633,7 @@ public:
             // Wanting the screen is the opposite of handing it over, so
             // anything asking this PC to take it is welcome from here.
             handoverUntilTick_ = 0;
-            // And it turns the television on, which ends any <Standby> this
-            // service was still holding (hard rule 18).
-            SetDisplayOwnsStandby(false);
+            TvTurnedOn();
             device_->WakeAndClaimInput(true);
             // Brought up to date here, under the lock this already holds, so
             // the answer is current the instant this returns rather than on the
@@ -3522,7 +3652,7 @@ public:
             // without it: a switch asked for from the command line while this
             // service had the set off, after which the next screen-off would
             // have read "already off" and left the set showing that input.
-            SetDisplayOwnsStandby(false);
+            TvTurnedOn();
             device_->SendImageViewOn();
             Sleep(kInputSettleMs);
         }
@@ -3695,7 +3825,7 @@ public:
             return false;
         }
         Log("asked to put this PC on screen; claiming it");
-        SetDisplayOwnsStandby(false);   // it turns the TV on: hard rule 18
+        TvTurnedOn();
         const bool ok = device_->WakeAndClaimInput();
         RefreshSnapshot();
         GoHot();
@@ -4154,7 +4284,15 @@ public:
     // touch CEC in hours, by which time the TV has dropped our registration.
     std::string RunCommand(const std::string& name, const std::string& argument) {
         std::lock_guard<std::recursive_timed_mutex> guard(mutex_);
-        if (!device_ && !Attach()) return "ERR not attached to a CEC port";
+        // Checked on the first command after a pause rather than on every one:
+        // it is two writes, and a run of volume presses has just proved the
+        // port by using it. Never inside a hold, where the search would keep a
+        // release waiting.
+        const bool idle = !lastTrafficTick_ || GetTickCount() - lastTrafficTick_ >=
+                                                   kIdleBeforeAnnounceMs;
+        if (!device_ || (idle && !holding_)) {
+            if (!PortAnswers("command")) return "ERR not attached to a CEC port";
+        }
 
         // Re-announce only when the registration may have gone stale. Doing it
         // before every command added ~1.1s to each keypress, which made the
@@ -4212,7 +4350,7 @@ public:
             // claims the screen before spending anything on upkeep: the
             // announce EnsureAnnounced may have wanted has been moved to after
             // the claim, which is the order the wake path has always used.
-            SetDisplayOwnsStandby(false);   // it turns the TV on: hard rule 18
+            TvTurnedOn();
             ok = device_->WakeAndClaimInput(true);
             announceAfterClaim = true;
             // Wanting the screen is the opposite of handing it over.
@@ -4240,10 +4378,8 @@ public:
             Log("pipe command 'tv-standby': the TV reports %s, sending <Standby>",
                 cec::PowerStatusName(status));
             const DWORD sentAt = GetTickCount();
-            ok = device_->SendStandby();
+            ok = SendStandby();
             if (ok) {
-                lastStandbySentTick_ = sentAt;
-                g_userActiveTick = 0;
                 // Verified, unlike every other command here, because this one
                 // has a second route when the first is refused and a menu item
                 // that quietly does nothing is the complaint that found it. The
@@ -4254,7 +4390,10 @@ public:
                 // leads to only turns a set off, and the wait ends the moment
                 // standby is reported, which on the TCL is about three seconds.
                 const cec::PowerStatus after = device_->WaitForStandby(5000);
-                if (after == cec::PowerStatus::On) PressPowerOff(4000, sentAt);
+                if (after == cec::PowerStatus::On ||
+                    device_->Refused(0x36, sentAt)) {
+                    PressPowerOff(4000, sentAt);
+                }
             }
         } else if (name == "active-source") {
             ok = device_->SendActiveSource();
@@ -4496,6 +4635,9 @@ private:
     // The search for a port after a display arrives with none attached. See
     // AttachIfDisplayReturned. Zero when no search is open.
     DWORD attachUntilTick_ = 0;
+    // Set when that search is what attached, so that the check it hands on to
+    // does not ask for another. See RecheckAddressIfDisplayChanged.
+    bool attachedOnArrival_ = false;
     DWORD nextAttachTick_ = 0;
     DWORD lastAnnounceTick_ = 0;
     DWORD lastStandbySentTick_ = 0;
@@ -4705,6 +4847,13 @@ std::atomic<bool> g_systemShutdownHandled{false};
 bool DisplayStillOff() { return g_displayState.load() == 0; }
 bool DisplayOwnsStandby() { return g_displayStandbySent.load(); }
 void SetDisplayOwnsStandby(bool owned) { g_displayStandbySent = owned; }
+// For whatever turns the television on because it was asked to, rather than
+// because a person came back: it is no longer off by this service's doing (hard
+// rule 18), and the last wake is no longer one that nobody has used.
+void TvTurnedOn() {
+    g_displayStandbySent = false;
+    g_wakePending = false;
+}
 bool PowerDownStarted() {
     return g_powerDownInProgress.load() || g_systemShutdownHandled.load();
 }
@@ -4740,7 +4889,16 @@ bool TrayIsWatchingTheScreen() {
     const DWORD start = GetTickCount();
     for (;;) {
         const DWORD reported = g_trayScreenOnTick.load();
-        if (reported && GetTickCount() - reported < kTrayReportFreshMs) return true;
+        // Against the moment the screen came on as well as against now: this
+        // thread may have been turning the TV off for ten seconds while the
+        // report arrived, and judged by its age alone it no longer counted. A
+        // TV whose signal dropped was then turned straight back on, with nobody
+        // there.
+        if (reported &&
+            (GetTickCount() - reported < kTrayReportFreshMs ||
+             static_cast<LONG>(reported - g_screenOnTick.load()) >= 0)) {
+            return true;
+        }
         if (GetTickCount() - start >= kTrayReportWaitMs) return false;
         if (WaitForSingleObject(g_stopEvent, 100) == WAIT_OBJECT_0) return true;
     }
@@ -4766,6 +4924,8 @@ bool WakeTheTvPatiently() {
     if (!woke) {
         Log("wake: gave up turning the TV on (%s)",
             g_session.LastError().c_str());
+    } else {
+        g_session.MakeSureItWoke(g_stopEvent);
     }
     GoHot();
     return true;
@@ -4935,7 +5095,14 @@ DWORD WINAPI DisplayFollowThread(LPVOID) {
             // Left to the tray, which can see input. The television is woken by
             // the 'user-active' branch above when a person turns up, and stays
             // off when the screen was woken by its own signal returning.
-            if (TrayIsWatchingTheScreen()) {
+            //
+            // Unless one already has, while the TV was being turned off or
+            // before Windows told this service that the screen was back. The
+            // tray reports a person once, so nothing more would come.
+            if (PersonSinceScreenOff()) {
+                Log("someone was here as the screen came back; turning the TV "
+                    "back on");
+            } else if (TrayIsWatchingTheScreen()) {
                 Log("display on: waiting to see whether a person did that");
                 continue;
             }
@@ -5011,8 +5178,10 @@ struct QueuedRemoteKey {
     uint8_t ui;
     uint8_t vk;        // 0 when the button has no default
     bool repeat;       // the TV repeating a held button
+    DWORD tick;        // when it was pressed
 };
 std::vector<QueuedRemoteKey> g_remoteKeys;
+constexpr DWORD kRemoteKeyFreshMs = 3000;
 
 // A queue this deep already means nobody is collecting. Bounded so that a tray
 // app that has exited cannot make the service grow a list forever.
@@ -5090,7 +5259,8 @@ void OnUserControl(uint8_t uiCommand, bool pressed) {
     {
         std::lock_guard<std::mutex> guard(g_remoteKeyMutex);
         if (g_remoteKeys.size() >= kMaxQueuedKeys) return;
-        g_remoteKeys.push_back({uiCommand, match ? match->vk : uint8_t{0}, repeat});
+        g_remoteKeys.push_back(
+            {uiCommand, match ? match->vk : uint8_t{0}, repeat, now});
     }
     if (g_remoteKeyEvent) SetEvent(g_remoteKeyEvent);
 }
@@ -5098,7 +5268,12 @@ void OnUserControl(uint8_t uiCommand, bool pressed) {
 std::string DrainRemoteKeys() {
     std::lock_guard<std::mutex> guard(g_remoteKeyMutex);
     std::string response = "OK";
+    const DWORD now = GetTickCount();
     for (const auto& key : g_remoteKeys) {
+        // Left behind by a tray that could not get through, or was not running,
+        // when it was pressed. Typed now, along with whatever button has just
+        // been pressed, it would go to a program it was never meant for.
+        if (now - key.tick >= kRemoteKeyFreshMs) continue;
         char item[12];
         snprintf(item, sizeof(item), " %02X%02X%s", key.ui, key.vk,
                  key.repeat ? "R" : "");
@@ -5379,6 +5554,7 @@ std::string HandlePipeRequest(const std::string& request) {
         // A person is here. That matters when this service turned the TV off,
         // and equally after a wake, where it is the only reliable sign that
         // anybody is in the room.
+        // Kept either way: see PersonSinceScreenOff.
         const bool wanted = DisplayOwnsStandby() || g_wakePending.load();
         Log("tray: keyboard or mouse input %s ms ago%s",
             count >= 3 ? std::to_string(strtoul(parts[2].c_str(), nullptr, 10)).c_str()
@@ -5393,13 +5569,17 @@ std::string HandlePipeRequest(const std::string& request) {
     if (verb == "CMD" && count >= 2 && parts[1] == "screen-on") {
         const DWORD now = GetTickCount();
         g_trayScreenOnTick = now ? now : 1;
-        auto ms = [&](size_t i) {
-            return count > i && parts[i] != "-"
-                       ? std::to_string(strtoul(parts[i].c_str(), nullptr, 10)) + " ms ago"
+        // Two numbers in the one field, since a request has three at most and
+        // the last keeps whatever is left.
+        auto ms = [](const std::string& text) {
+            return !text.empty() && text != "-"
+                       ? std::to_string(strtoul(text.c_str(), nullptr, 10)) + " ms ago"
                        : std::string("unknown");
         };
+        const size_t space = parts[2].find(' ');
         Log("tray: screen on; last input %s, screen went off %s",
-            ms(2).c_str(), ms(3).c_str());
+            ms(parts[2].substr(0, space)).c_str(),
+            ms(space == std::string::npos ? "" : parts[2].substr(space + 1)).c_str());
         return "OK";
     }
     if (verb == "CMD" && count >= 2 && parts[1] == "input-watch-ended") {
@@ -5480,6 +5660,7 @@ void HandleSystemShutdown(const char* phase) {
     // Re-read rather than trusting what was loaded at boot, so a setting
     // changed since then actually takes effect.
     LoadSettings();
+    LoadShutdownWords();
 
     std::string detail;
     const cec::ShutdownRecord seen =
@@ -5581,7 +5762,7 @@ DWORD WINAPI HandlerEx(DWORD control, DWORD eventType, LPVOID eventData,
                 // hypothetical: it happened on 15 of 15 suspends when this path
                 // verified at 800ms. Verification belongs only where there is
                 // budget to wait out the transition, i.e. preshutdown.
-                case PBT_APMSUSPEND:
+                case PBT_APMSUSPEND: {
                     LoadSettings();
                     Log("power event: suspending");
                     // Before anything else, so a display-off standby that has
@@ -5592,7 +5773,11 @@ DWORD WINAPI HandlerEx(DWORD control, DWORD eventType, LPVOID eventData,
                     // person, which it would be if this still said "on" from
                     // before the sleep.
                     g_displayState = 0;
-                    g_wakePending = false;
+                    g_screenOffTick = GetTickCount();
+                    // Still waiting for a person from the last wake: nobody
+                    // came, and this service never turned the TV on. Read here
+                    // and acted on below.
+                    const bool nobodyCame = g_wakePending.exchange(false);
                     g_userResumeEarly = false;
                     // Anything the display thread had queued is stale from
                     // here: this path owns the television now, and a screen
@@ -5616,6 +5801,20 @@ DWORD WINAPI HandlerEx(DWORD control, DWORD eventType, LPVOID eventData,
                         g_session.LeaveBusQuiet();
                         break;
                     }
+                    // A PC that woke by itself and is going back to sleep has
+                    // no business with the TV. The set is as the last sleep
+                    // left it, or somebody has turned it on for something else,
+                    // and this PC would not know: it left the bus for that
+                    // sleep, and with the screen off it has not rejoined. It
+                    // could not hear the set answer either, and took the
+                    // silence for a set that is on, which on the TCL turned it
+                    // on in the night.
+                    if (nobodyCame) {
+                        Log("sleep: nobody has used this PC since it woke; the "
+                            "TV is left as it is");
+                        g_session.LeaveBusQuiet();
+                        break;
+                    }
                     // Windows blanks the display before it suspends, so on a
                     // machine that sleeps after its display timeout the TV is
                     // already off and this service put it there. A second
@@ -5634,6 +5833,7 @@ DWORD WINAPI HandlerEx(DWORD control, DWORD eventType, LPVOID eventData,
                     // the <Standby> above is done with.
                     g_session.LeaveBusQuiet();
                     break;
+                }
 
                 // RESUMEAUTOMATIC always fires on wake; RESUMESUSPEND only
                 // fires when a user is present. Handling just the first avoids
@@ -5735,6 +5935,9 @@ DWORD WINAPI HandlerEx(DWORD control, DWORD eventType, LPVOID eventData,
                     // be told from one woken by a person.
                     static const char* const kStates[] = {"off", "on", "dimmed"};
                     Log("windows: screen %s", kStates[state]);
+                    // Before the state, which is what others wait on.
+                    if (state == 0) g_screenOffTick = GetTickCount();
+                    if (state == 1) g_screenOnTick = GetTickCount();
                     g_displayState = state;
                     if (g_displayEvent) SetEvent(g_displayEvent);
                     break;
@@ -5811,6 +6014,7 @@ VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
     // Before anything else asks what a shutdown was: the answer is in the
     // event log from the last one, and reading it now means the first shutdown
     // after this start is already understood.
+    LoadShutdownWords();
     LearnShutdownWords();
     if (ModernStandby()) {
         Log("this PC uses Modern Standby, so sleeping arrives as the screen "
