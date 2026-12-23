@@ -126,11 +126,13 @@ Read these before changing the power or volume paths.
   has answered a question sent to its own address.
 - Source files stay ASCII.
 
-## Contact
+## Problems and ideas
 
-Write to business.pdm@proton.me. The service log helps more than anything else:
-it is at `C:\ProgramData\CecService\service.log`, and the guide in the app says
-how to send it.
+Open an [issue](https://github.com/PDM-27/HDMI-CEC-Display-Control/issues). The
+service log helps more than anything else. It is at
+`C:\ProgramData\CecService\service.log`, and the guide in the app says what is in
+it. Issues are public, and the log holds the name of your PC, so change that
+first if you would rather not share it.
 
 ## Licence
 

@@ -5066,8 +5066,11 @@ const GuideEntry kGuide[] = {
     {L"Support", nullptr},
 
     {L"Something not working, or an idea for it?",
-     L"Write to business.pdm@proton.me. The log helps more than anything else, "
-     L"and the part above says what is in it."},
+     L"Open an issue at "
+     L"https://github.com/PDM-27/HDMI-CEC-Display-Control/issues and say what "
+     L"happened. The log helps more than anything else, and the part above "
+     L"says what is in it. Issues are public, so change the name of this PC in "
+     L"the log first if you would rather not share it."},
 
     {L"If you would like to support the app.",
      L"It is free, and it stays free. If it saved you some trouble there is a "

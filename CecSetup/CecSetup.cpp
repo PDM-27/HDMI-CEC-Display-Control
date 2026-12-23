@@ -497,9 +497,9 @@ void WriteArpEntry(const std::wstring& dir) {
     text(L"UninstallString", uninstall);
     text(L"DisplayIcon", dir + L"\\" + kTrayExe + L",0");
     // Installed Apps offers this to anyone who never opens the app itself.
-    // URLInfoAbout belongs beside it and is deliberately absent until there is a
-    // project page to point it at; a tip jar is not an "about" link.
-    text(L"HelpLink", L"mailto:business.pdm@proton.me");
+    text(L"URLInfoAbout", L"https://github.com/PDM-27/HDMI-CEC-Display-Control");
+    text(L"HelpLink",
+         L"https://github.com/PDM-27/HDMI-CEC-Display-Control/issues");
 
     // Modify is meaningless here - there is nothing to configure that the app
     // does not configure itself - but Repair is real, so it is left offered.
