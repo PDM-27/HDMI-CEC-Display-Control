@@ -30,5 +30,8 @@ cl /nologo /EHsc /std:c++20 /W3 /DUNICODE /D_UNICODE /Dprivate=public /D_ALLOW_K
 echo ===== setup_test
 cl /nologo /EHsc /std:c++20 /W3 /DUNICODE /D_UNICODE setup_test.cpp /Fo:"%OUT%\\" /Fe:"%OUT%\setup_test.exe" user32.lib gdi32.lib ole32.lib shell32.lib advapi32.lib comctl32.lib >"%OUT%\setup_test.build.txt" 2>&1 || (type "%OUT%\setup_test.build.txt" & set FAIL=1)
 "%OUT%\setup_test.exe" || set FAIL=1
+echo ===== xbox_test
+cl /nologo /EHsc /std:c++20 /W4 /DUNICODE /D_UNICODE xbox_test.cpp ..\CecTray\XboxButton.cpp /Fo:"%OUT%\\" /Fe:"%OUT%\xbox_test.exe" user32.lib >"%OUT%\xbox_test.build.txt" 2>&1 || (type "%OUT%\xbox_test.build.txt" & set FAIL=1)
+"%OUT%\xbox_test.exe" || set FAIL=1
 echo ===== overall FAIL=%FAIL%
 exit /b %FAIL%

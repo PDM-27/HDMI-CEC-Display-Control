@@ -164,11 +164,13 @@
     <ClCompile Include="CecTray.cpp" />
     <ClCompile Include="PointerHider.cpp" />
     <ClCompile Include="VolumePanel.cpp" />
+    <ClCompile Include="XboxButton.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\CecTest\PipeProtocol.h" />
     <ClInclude Include="AudioOutputs.h" />
     <ClInclude Include="PointerHider.h" />
+    <ClInclude Include="XboxButton.h" />
     <ClInclude Include="VolumePanel.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>

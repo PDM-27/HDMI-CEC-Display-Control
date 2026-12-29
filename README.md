@@ -50,7 +50,8 @@ and its log.
   any button able to send a different key or a mouse click.
 - Switch Input lists everything on the TV's HDMI ports and puts it on screen,
   including another PC running this app.
-- A hotkey (Ctrl+Alt+Shift+P) that brings the TV back to this PC from anything.
+- A hotkey (Ctrl+Alt+Shift+P) that brings the TV back to this PC from anything,
+  and the Xbox button on a controller can do the same.
 - Keep PC and TV awake, for a long video or presentation.
 - A guide in the menu that answers the common questions.
 
