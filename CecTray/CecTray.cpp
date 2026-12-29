@@ -4745,6 +4745,9 @@ const GuideEntry kGuide[] = {
      L"and Switch Pro controllers, the 2026 Steam Controller, and others that "
      L"Windows sees as an Xbox controller. A Switch controller on a cable only "
      L"works while Steam or a game is using it.\n"
+     L"If a wireless controller is off, the first press turns it on. Press "
+     L"again once it has connected. Most controllers cannot wake a PC that is "
+     L"asleep, but once something else wakes it, the TV comes on as usual.\n"
      L"Windows or Steam may still open their own menu when you press it. Both "
      L"have a setting to turn that off."},
 
