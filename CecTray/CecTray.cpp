@@ -4206,7 +4206,14 @@ void OnController(const char* what, tray::PadKind kind, DWORD ms) {
                                                        : "xbox";
     g_commands.Post(std::string("CMD home-button ") + what + " " + name + " " +
                     MsText(ms));
-    if (strcmp(what, "tap") == 0) g_commands.Post("CMD tv-on");
+    if (strcmp(what, "tap") != 0) return;
+    // The PC's own screen first, or the TV comes on to a PC with no picture to
+    // show. The hotkey needs no help, being a key, but Windows does not count
+    // most controllers as somebody using the PC. Seen on 2026-12-29: the TV on,
+    // and the screen still off half a minute later. This lights it within a
+    // third of a second, and starts its timeout again.
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    g_commands.Post("CMD tv-on");
 }
 
 // Never destroyed: its thread may still be waiting for a Bluetooth controller
