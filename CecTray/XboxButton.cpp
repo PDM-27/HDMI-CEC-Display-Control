@@ -63,6 +63,7 @@ bool XboxButton::Tick(DWORD now) {
 
     bool any = false;
     bool tap = false;
+    DWORD held = 0;
     for (DWORD place = 0; place < XUSER_MAX_COUNT; ++place) {
         Pad& pad = pads_[place];
         if (!pad.here && !search) continue;
@@ -70,19 +71,33 @@ bool XboxButton::Tick(DWORD now) {
         if (getState_(place, &state) != ERROR_SUCCESS) {
             // Gone, and with it any press that was under way: a hold that
             // turned the controller off ends like this.
+            if (pad.here) Say("gone");
             pad = Pad();
             continue;
         }
+        if (!pad.here) Say("connected");
         pad.here = true;
         any = true;
         const bool down = (state.Gamepad.wButtons & kXboxButton) != 0;
         if (down && !pad.down) pad.downSince = now;
-        if (!down && pad.down && now - pad.downSince < kHoldMs) tap = true;
+        if (!down && pad.down) {
+            held = now - pad.downSince;
+            if (held < kHoldMs) {
+                tap = true;
+            } else {
+                Say("hold", held);
+            }
+        }
         pad.down = down;
     }
     SetPace(any ? kLookMs : kSearchMs);
 
-    if (!tap || (tapped_ && now - lastTap_ < kSameTapMs)) return false;
+    if (!tap) return false;
+    if (tapped_ && now - lastTap_ < kSameTapMs) {
+        Say("repeat", held);
+        return false;
+    }
+    Say("tap", held);
     tapped_ = true;
     lastTap_ = now;
     return true;

@@ -503,6 +503,7 @@ void ReportUnreachable(const std::string& request) {
         request.find("user-active") != std::string::npos ||
         request.find("screen-on") != std::string::npos ||
         request.find("input-watch") != std::string::npos ||
+        request.find("xbox-button") != std::string::npos ||
         request.find("keep-awake") != std::string::npos) {
         return;
     }
@@ -4195,6 +4196,11 @@ void ApplyPointerOptions() {
 // Off unless asked for: the button already has a job in Windows, and a TV that
 // changes input by itself is a surprise.
 bool ApplyXboxButton() {
+    // In the service's log, so a TV that did not come back can be told from a
+    // press that was never seen.
+    g_xboxButton.TellMe([](const char* what, DWORD ms) {
+        g_commands.Post(std::string("CMD xbox-button ") + what + " " + MsText(ms));
+    });
     return g_xboxButton.Configure(g_window, kXboxButtonTimer,
                                   ReadAppDword(L"XboxButton", 0) != 0);
 }

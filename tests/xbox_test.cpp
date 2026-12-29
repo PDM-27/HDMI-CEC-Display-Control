@@ -3,6 +3,7 @@
 #include "../CecTray/XboxButton.h"
 
 #include <cstdio>
+#include <string>
 
 static int failures = 0;
 static void Expect(bool ok, const char* what) {
@@ -23,6 +24,7 @@ static DWORD WINAPI Fake(DWORD place, XINPUT_STATE* state) {
 // Close to the tick count's wrap, which every case below then runs across.
 static DWORD now = 0xFFFFF000;
 static tray::XboxButton button;
+static std::string told;
 static int Pass(DWORD ms) {
     int taps = 0;
     for (DWORD t = 0; t < ms; t += 50) {
@@ -40,6 +42,7 @@ static int Press(int place, DWORD ms) {
 
 int main() {
     button.UseForTest(Fake);
+    button.TellMe([](const char* what, DWORD) { told += std::string(what) + " "; });
     Expect(button.Configure(nullptr, 1, false) && Pass(5000) == 0 && asked[0] == 0,
            "turned off, it never looks");
     Expect(button.Configure(nullptr, 1, true), "turned on");
@@ -91,6 +94,10 @@ int main() {
     down[0] = false;
     Expect(Pass(1000) == 0, "turned off during a press, nothing comes of it");
 
+    std::printf("  told: %s\n", told.c_str());
+    Expect(told == "connected tap tap hold gone connected tap repeat tap tap "
+                   "connected tap repeat tap ",
+           "and the log is told of each thing once");
     std::printf("\n%s\n", failures ? "FAILURES" : "all checks passed");
     return failures ? 1 : 0;
 }

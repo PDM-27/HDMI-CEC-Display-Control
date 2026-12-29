@@ -28,6 +28,11 @@ class XboxButton {
 public:
     using GetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
+    // Told what the controller did, for the log: "connected", "gone", "tap",
+    // "hold", or "repeat", and how long the button was down where that applies.
+    using Note = void (*)(const char* what, DWORD ms);
+    void TellMe(Note note) { note_ = note; }
+
     // Starts or stops looking. The timer is on the given window, which passes
     // it to Tick. False if this Windows has no way to read the button.
     bool Configure(HWND window, UINT_PTR timerId, bool enabled);
@@ -46,8 +51,12 @@ private:
     };
 
     void SetPace(UINT ms);
+    void Say(const char* what, DWORD ms = 0) const {
+        if (note_) note_(what, ms);
+    }
 
     GetState getState_ = nullptr;
+    Note note_ = nullptr;
     HWND window_ = nullptr;
     UINT_PTR timerId_ = 0;
     UINT pace_ = 0;

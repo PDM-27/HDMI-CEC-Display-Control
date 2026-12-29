@@ -5586,6 +5586,24 @@ std::string HandlePipeRequest(const std::string& request) {
         Log("tray: stopped watching, no keyboard or mouse input seen");
         return "OK";
     }
+    // What the controller did, for the log alone. A tap is followed by a tv-on
+    // of its own. The words are matched rather than copied, since anybody on
+    // this PC can write to the pipe.
+    if (verb == "CMD" && count >= 3 && parts[1] == "xbox-button") {
+        const size_t space = parts[2].find(' ');
+        const std::string what = parts[2].substr(0, space);
+        const unsigned long ms =
+            space == std::string::npos
+                ? 0
+                : strtoul(parts[2].c_str() + space + 1, nullptr, 10);
+        if (what == "connected") Log("tray: controller connected");
+        else if (what == "gone") Log("tray: controller disconnected");
+        else if (what == "tap") Log("tray: Xbox button tapped (%lu ms); bringing the TV back", ms);
+        else if (what == "hold") Log("tray: Xbox button held (%lu ms); ignored", ms);
+        else if (what == "repeat") Log("tray: Xbox button again (%lu ms), too soon after the last; ignored", ms);
+        else return "ERR unrecognised request";
+        return "OK";
+    }
     if (verb == "DEVICES") return DescribeDevices();
 
     // Put that HDMI port on screen. The service decides how; see SwitchTo.
