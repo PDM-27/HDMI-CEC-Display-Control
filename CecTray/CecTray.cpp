@@ -38,8 +38,8 @@
 #include <thread>
 
 #include "../CecTest/PipeProtocol.h"
+#include "HomeButton.h"
 #include "PointerHider.h"
-#include "XboxButton.h"
 #include "VolumePanel.h"
 #include "resource.h"
 
@@ -311,7 +311,7 @@ enum MenuId : UINT {
     kMenuHotkeyChange,
     // Likewise, from right-clicking "TV remote controls this PC".
     kMenuRemoteKeysChange,
-    kMenuXboxButton,
+    kMenuHomeButton,
     kMenuHidePointer,
     // Likewise, from right-clicking "Hide the mouse pointer when idle".
     kMenuHidePointerOptions,
@@ -503,7 +503,7 @@ void ReportUnreachable(const std::string& request) {
         request.find("user-active") != std::string::npos ||
         request.find("screen-on") != std::string::npos ||
         request.find("input-watch") != std::string::npos ||
-        request.find("xbox-button") != std::string::npos ||
+        request.find("home-button") != std::string::npos ||
         request.find("keep-awake") != std::string::npos) {
         return;
     }
@@ -4160,8 +4160,6 @@ void ShowRemoteCapture() {
 
 tray::PointerHider g_pointerHider;
 constexpr UINT_PTR kPointerTimer = 9;
-constexpr UINT_PTR kXboxButtonTimer = 12;
-tray::XboxButton g_xboxButton;
 
 // The choices offered, and the values stored. Anything else read back from the
 // registry is treated as the default rather than trusted.
@@ -4193,16 +4191,32 @@ void ApplyPointerOptions() {
     g_pointerHider.Configure(g_window, kPointerTimer, LoadPointerOptions());
 }
 
-// Off unless asked for: the button already has a job in Windows, and a TV that
-// changes input by itself is a surprise.
-bool ApplyXboxButton() {
-    // In the service's log, so a TV that did not come back can be told from a
-    // press that was never seen.
-    g_xboxButton.TellMe([](const char* what, DWORD ms) {
-        g_commands.Post(std::string("CMD xbox-button ") + what + " " + MsText(ms));
-    });
-    return g_xboxButton.Configure(g_window, kXboxButtonTimer,
-                                  ReadAppDword(L"XboxButton", 0) != 0);
+// On the controllers' own thread, which is safe: posting is all it does.
+//
+// Everything goes in the service's log, so a TV that did not come back can be
+// told from a press that was never seen. A tap then does the same as the hotkey,
+// and always. Doing nothing when this PC is already on screen would be tidier,
+// but some TVs never say what they are showing, and on those it would never
+// work. Checked in a full screen game: it changes nothing there.
+void OnController(const char* what, tray::PadKind kind, DWORD ms) {
+    const char* name = kind == tray::PadKind::Ps4      ? "ps4"
+                       : kind == tray::PadKind::Ps5    ? "ps5"
+                       : kind == tray::PadKind::Switch ? "switch"
+                       : kind == tray::PadKind::Steam  ? "steam"
+                                                       : "xbox";
+    g_commands.Post(std::string("CMD home-button ") + what + " " + name + " " +
+                    MsText(ms));
+    if (strcmp(what, "tap") == 0) g_commands.Post("CMD tv-on");
+}
+
+// Never destroyed: its thread may still be waiting for a Bluetooth controller
+// when the process ends.
+tray::HomeButton& g_homeButton = *new tray::HomeButton(OnController);
+
+// Off unless asked for: the button already has a job in Windows and in games,
+// and a TV that changes input by itself is a surprise.
+void ApplyHomeButton() {
+    g_homeButton.Turn(ReadAppDword(L"HomeButton", 0) != 0);
 }
 
 // A crash would otherwise leave the pointer invisible until the next start.
@@ -4478,8 +4492,9 @@ void ShowMenu() {
     hotkeyLabel += L"   (right-click to edit)";
     AppendToggle(settings, kMenuHotkeyEnabled, hotkeyLabel.c_str(),
                  g_hotkeyEnabled);
-    AppendToggle(settings, kMenuXboxButton, L"Return to PC with Xbox button",
-                 ReadAppDword(L"XboxButton", 0) != 0);
+    AppendToggle(settings, kMenuHomeButton,
+                 L"Return to PC with controller Home button",
+                 ReadAppDword(L"HomeButton", 0) != 0);
     if (connected) {
         // Edited the same way as the hotkey, and labelled the same way.
         AppendToggle(settings, kMenuForwardRemoteKeys,
@@ -4713,12 +4728,18 @@ const GuideEntry kGuide[] = {
      L"take ten seconds or more. To change the combination, right-click that "
      L"item under Settings."},
 
-    {L"The Xbox button on a controller can do the same.",
-     L"Turn on \"Return to PC with Xbox button\" under Settings, and a tap of "
-     L"the button brings the TV back to this PC, on or off. Holding it, which "
-     L"turns the controller off, does nothing to the TV. Windows still opens "
-     L"Game Bar as well, unless you turn that off under Gaming in Windows' own "
-     L"settings."},
+    {L"A controller's Home button can do the same.",
+     L"Turn on \"Return to PC with controller Home button\" under Settings, and "
+     L"a tap of the button brings the TV back to this PC, even if the TV is "
+     L"off. Holding it does nothing to the TV, since that is how most "
+     L"controllers are turned off.\n"
+     L"Home is the button with the Xbox, PlayStation, or Steam logo, or the "
+     L"house on a Switch controller. It works with Xbox, PlayStation 4 and 5, "
+     L"and Switch Pro controllers, the 2026 Steam Controller, and others that "
+     L"Windows sees as an Xbox controller. A Switch controller on a cable only "
+     L"works while Steam or a game is using it.\n"
+     L"Windows or Steam may still open their own menu when you press it. Both "
+     L"have a setting to turn that off."},
 
     {L"The TV remote can drive this PC.",
      L"If your TV forwards its remote to whichever input is showing, its "
@@ -5546,15 +5567,9 @@ void OnCommand(UINT id) {
             break;
         case kMenuHotkeyChange: ShowHotkeyCapture(); break;
         case kMenuRemoteKeysChange: ShowRemoteCapture(); break;
-        case kMenuXboxButton:
-            WriteAppDword(L"XboxButton", ReadAppDword(L"XboxButton", 0) ? 0 : 1);
-            if (!ApplyXboxButton()) {
-                WriteAppDword(L"XboxButton", 0);
-                MessageBoxW(nullptr,
-                            L"This version of Windows does not let apps see the "
-                            L"Xbox button.",
-                            kAppName, MB_OK | MB_ICONWARNING);
-            }
+        case kMenuHomeButton:
+            WriteAppDword(L"HomeButton", ReadAppDword(L"HomeButton", 0) ? 0 : 1);
+            ApplyHomeButton();
             break;
         case kMenuHidePointer:
             WriteAppDword(L"HidePointer", ReadAppDword(L"HidePointer", 0) ? 0 : 1);
@@ -6086,14 +6101,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
             return 0;
 
         case WM_TIMER:
-            if (wParam == kXboxButtonTimer) {
-                // The same as the hotkey, and always sent. Doing nothing when
-                // this PC is already on screen would be tidier, but some TVs
-                // never say what they are showing, and on those it would never
-                // work. Checked in a full screen game: it changes nothing there.
-                if (g_xboxButton.Tick(GetTickCount())) g_commands.Post("CMD tv-on");
-                return 0;
-            }
             if (wParam == kPointerTimer) {
                 g_pointerHider.Tick();
                 return 0;
@@ -6296,7 +6303,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
             if (g_keepAwake) SendRequest("CMD keep-awake-off");
             g_pointerHider.Show();
             KillTimer(window, kPointerTimer);
-            KillTimer(window, kXboxButtonTimer);
             WTSUnRegisterSessionNotification(window);
             UnregisterHotkeyIfAny();
             Shell_NotifyIconW(NIM_DELETE, &g_icon);
@@ -6408,7 +6414,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
                                 &g_hookThreadId);
     UpdateKeyboardVolume();
     ApplyPointerOptions();
-    ApplyXboxButton();
+    ApplyHomeButton();
     WTSRegisterSessionNotification(g_window, NOTIFY_FOR_THIS_SESSION);
 
     g_remoteKeyStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -6474,6 +6480,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         CloseHandle(g_remoteKeyThread);
     }
     StopAnswerRefresher();
+    g_homeButton.Stop();
     g_commands.Stop();
     StopOutputWatch();
     CoUninitialize();

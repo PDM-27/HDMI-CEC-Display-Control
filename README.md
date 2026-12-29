@@ -51,7 +51,8 @@ and its log.
 - Switch Input lists everything on the TV's HDMI ports and puts it on screen,
   including another PC running this app.
 - A hotkey (Ctrl+Alt+Shift+P) that brings the TV back to this PC from anything,
-  and the Xbox button on a controller can do the same.
+  and the Home button on an Xbox, PlayStation, Switch, or Steam controller can do
+  the same. PlayStation and Switch have only been tested with a stand-in so far.
 - Keep PC and TV awake, for a long video or presentation.
 - A guide in the menu that answers the common questions.
 

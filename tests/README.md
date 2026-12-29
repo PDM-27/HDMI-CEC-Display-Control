@@ -80,9 +80,10 @@ cl /nologo /EHsc /std:c++17 /W3 pipe_test.cpp ..\CecService\PipeServer.cpp ^
 - **panel_test** - the volume slider let go of while still moving, and the mouse
   taken away in the middle of a drag. Links the real `VolumePanel`, made on a
   desktop that is never shown.
-- **xbox_test** - when a press of the Xbox button counts: a tap, not a hold, not
-  a bounce, not the controller switching off, and once when two controllers
-  show the same press. Links the real `XboxButton`.
+- **home_test** - when a press of a controller's Home button counts: a tap, not a
+  hold, not a bounce, not the controller switching off, and once when two
+  controllers show the same press. Also where the button is in each controller's
+  messages. Links the real `HomeButton`.
 - **setup_test** - that "Remove everything" deletes this app's files and nothing
   else, wherever it is run from. Includes the real `CecSetup.cpp` and works in a
   folder of its own in the temp folder.

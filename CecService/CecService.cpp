@@ -5589,18 +5589,29 @@ std::string HandlePipeRequest(const std::string& request) {
     // What the controller did, for the log alone. A tap is followed by a tv-on
     // of its own. The words are matched rather than copied, since anybody on
     // this PC can write to the pipe.
-    if (verb == "CMD" && count >= 3 && parts[1] == "xbox-button") {
-        const size_t space = parts[2].find(' ');
-        const std::string what = parts[2].substr(0, space);
-        const unsigned long ms =
-            space == std::string::npos
-                ? 0
-                : strtoul(parts[2].c_str() + space + 1, nullptr, 10);
-        if (what == "connected") Log("tray: controller connected");
-        else if (what == "gone") Log("tray: controller disconnected");
-        else if (what == "tap") Log("tray: Xbox button tapped (%lu ms); bringing the TV back", ms);
-        else if (what == "hold") Log("tray: Xbox button held (%lu ms); ignored", ms);
-        else if (what == "repeat") Log("tray: Xbox button again (%lu ms), too soon after the last; ignored", ms);
+    if (verb == "CMD" && count >= 3 && parts[1] == "home-button") {
+        char what[16] = {};
+        char kind[16] = {};
+        unsigned long ms = 0;
+        if (sscanf_s(parts[2].c_str(), "%15s %15s %lu", what,
+                     static_cast<unsigned>(sizeof(what)), kind,
+                     static_cast<unsigned>(sizeof(kind)), &ms) != 3) {
+            return "ERR unrecognised request";
+        }
+        const std::string which = kind;
+        const char* name = which == "xbox"     ? "Xbox"
+                           : which == "ps4"    ? "PlayStation 4"
+                           : which == "ps5"    ? "PlayStation 5"
+                           : which == "switch" ? "Switch"
+                           : which == "steam"  ? "Steam"
+                                               : nullptr;
+        if (!name) return "ERR unrecognised request";
+        const std::string did = what;
+        if (did == "connected") Log("tray: %s controller connected", name);
+        else if (did == "gone") Log("tray: %s controller disconnected", name);
+        else if (did == "tap") Log("tray: Home tapped on the %s controller (%lu ms); bringing the TV back", name, ms);
+        else if (did == "hold") Log("tray: Home held on the %s controller (%lu ms); ignored", name, ms);
+        else if (did == "repeat") Log("tray: Home again on the %s controller (%lu ms), too soon after the last; ignored", name, ms);
         else return "ERR unrecognised request";
         return "OK";
     }
