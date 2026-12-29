@@ -289,8 +289,9 @@ std::unique_ptr<HomeButton::Reader> HomeButton::Open(const std::wstring& path,
                                                      bool& tryAgain) {
     auto reader = std::make_unique<Reader>();
     reader->path = path;
-    // Reading only, and sharing everything, so that nothing a game or Steam
-    // wants to do with the controller is in the way.
+    // Reading only, and sharing everything, so that this is not in the way of a
+    // game or Steam. The one thing it does stop is a program asking to have the
+    // controller all to itself, which Windows refuses while anybody listens.
     reader->file = CreateFileW(path.c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);

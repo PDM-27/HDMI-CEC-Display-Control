@@ -4746,8 +4746,10 @@ const GuideEntry kGuide[] = {
      L"Windows sees as an Xbox controller. A Switch controller on a cable only "
      L"works while Steam or a game is using it.\n"
      L"If a wireless controller is off, the first press turns it on. Press "
-     L"again once it has connected. Most controllers cannot wake a PC that is "
-     L"asleep, but once something else wakes it, the TV comes on as usual.\n"
+     L"again once it has connected.\n"
+     L"If the PC is asleep, it is up to Windows whether the button can wake it. "
+     L"A cable or the controller's own USB receiver often works, and Bluetooth "
+     L"usually does not. Once the PC is awake, the TV comes on as usual.\n"
      L"Windows or Steam may still open their own menu when you press it. Both "
      L"have a setting to turn that off."},
 
